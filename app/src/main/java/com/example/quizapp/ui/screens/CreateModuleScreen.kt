@@ -76,6 +76,7 @@ import com.example.quizapp.data.model.ChatAttachment
 import com.example.quizapp.data.model.ChatAttachmentType
 import com.example.quizapp.data.model.Flashcard
 import com.example.quizapp.data.model.StudyModule
+import com.example.quizapp.ui.components.CardImageEditor
 import com.example.quizapp.ui.components.ChatAttachmentHelper
 import kotlinx.coroutines.launch
 import java.util.UUID
@@ -156,10 +157,10 @@ fun CreateModuleScreen(
                     }
                 },
                 actions = {
-                    val canSave = title.isNotBlank() && cards.any { it.term.isNotBlank() && it.definition.isNotBlank() }
+                    val canSave = title.isNotBlank() && cards.any { it.isFilled }
                     IconButton(
                         onClick = {
-                            val validCards = cards.filter { it.term.isNotBlank() && it.definition.isNotBlank() }
+                            val validCards = cards.filter { it.isFilled }
                             if (title.isNotBlank() && validCards.isNotEmpty()) {
                                 val mod = StudyModule(
                                     id = "user_mod_" + System.currentTimeMillis(),
@@ -202,7 +203,6 @@ fun CreateModuleScreen(
                 .padding(16.dp),
             verticalArrangement = Arrangement.spacedBy(14.dp)
         ) {
-            // Module Info Card
             item {
                 Card(
                     modifier = Modifier.fillMaxWidth(),
@@ -261,7 +261,6 @@ fun CreateModuleScreen(
                 }
             }
 
-            // AI Generator Magic Box with File Attachment support
             item {
                 Card(
                     modifier = Modifier.fillMaxWidth(),
@@ -303,7 +302,6 @@ fun CreateModuleScreen(
 
                         Spacer(modifier = Modifier.height(10.dp))
 
-                        // Attach File Button
                         OutlinedButton(
                             onClick = {
                                 documentPickerLauncher.launch(arrayOf("*/*"))
@@ -346,7 +344,6 @@ fun CreateModuleScreen(
                             }
                         }
 
-                        // Attached files preview list
                         if (attachedFiles.isNotEmpty()) {
                             Spacer(modifier = Modifier.height(10.dp))
                             LazyRow(
@@ -411,7 +408,7 @@ fun CreateModuleScreen(
                                                         currentFiles.firstOrNull()?.name?.substringBeforeLast(".") ?: "Новый модуль"
                                                     }
                                                 }
-                                                val nonEmptyExisting = cards.filter { it.term.isNotBlank() && it.definition.isNotBlank() }
+                                                val nonEmptyExisting = cards.filter { it.isFilled }
                                                 cards.clear()
                                                 cards.addAll(nonEmptyExisting + generated)
                                                 aiGenerationStatus = "✅ Создано карточек: ${generated.size}"
@@ -458,7 +455,6 @@ fun CreateModuleScreen(
                 }
             }
 
-            // Cards section header
             item {
                 Row(
                     modifier = Modifier.fillMaxWidth(),
@@ -486,8 +482,7 @@ fun CreateModuleScreen(
                 }
             }
 
-            // Cards Input List
-            itemsIndexed(cards) { index, card ->
+            itemsIndexed(cards, key = { _, c -> c.id }) { index, card ->
                 Card(
                     modifier = Modifier.fillMaxWidth(),
                     shape = RoundedCornerShape(14.dp),
@@ -527,7 +522,7 @@ fun CreateModuleScreen(
                             modifier = Modifier
                                 .fillMaxWidth()
                                 .testTag("card_term_input_$index"),
-                            label = { Text("Термин / Вопрос") },
+                            label = { Text(if (card.imageReplacesTerm) "Термин / Вопрос (можно не вписывать)" else "Термин / Вопрос") },
                             shape = RoundedCornerShape(10.dp),
                             colors = OutlinedTextFieldDefaults.colors(
                                 focusedTextColor = MaterialTheme.colorScheme.onSurface,
@@ -548,7 +543,7 @@ fun CreateModuleScreen(
                             modifier = Modifier
                                 .fillMaxWidth()
                                 .testTag("card_def_input_$index"),
-                            label = { Text("Определение / Перевод") },
+                            label = { Text(if (card.imageReplacesDefinition) "Определение / Перевод (можно не вписывать)" else "Определение / Перевод") },
                             shape = RoundedCornerShape(10.dp),
                             colors = OutlinedTextFieldDefaults.colors(
                                 focusedTextColor = MaterialTheme.colorScheme.onSurface,
@@ -560,6 +555,19 @@ fun CreateModuleScreen(
                                 focusedLabelColor = MaterialTheme.colorScheme.primary,
                                 unfocusedLabelColor = MaterialTheme.colorScheme.onSurfaceVariant
                             )
+                        )
+                        Spacer(modifier = Modifier.height(10.dp))
+                        CardImageEditor(
+                            imagePath = card.imagePath,
+                            imageOnBack = card.imageOnBack,
+                            contentDescription = card.term,
+                            previewHeight = 140.dp,
+                            onChange = { path, onBack ->
+                                val pos = cards.indexOfFirst { it.id == card.id }
+                                if (pos >= 0) {
+                                    cards[pos] = cards[pos].copy(imagePath = path, imageOnBack = path != null && onBack)
+                                }
+                            }
                         )
                     }
                 }

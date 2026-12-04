@@ -94,16 +94,13 @@ fun FlashcardsScreen(
     val s = LocalStrings.current
     val context = LocalContext.current
 
-    // Full ordered deck for this session
     var allOrderedCards by remember(module.id, customCards) {
         val base = if (!customCards.isNullOrEmpty()) customCards else module.cards
         mutableStateOf(SpacedRepetitionEngine.orderCardsForGoal(base, LearnStudyGoal.MEMORIZE_ALL))
     }
 
-    // Queue of missed cards to re-appear in subsequent blocks of 8
     val missedQueue = remember { mutableStateListOf<Flashcard>() }
 
-    // Initial block of up to 8 cards
     val initialBlockPair = remember(allOrderedCards) {
         SpacedRepetitionEngine.buildNextBlockOf8(allOrderedCards, 0, emptyList())
     }
@@ -124,9 +121,7 @@ fun FlashcardsScreen(
     var isAutoPlaying by remember { mutableStateOf(false) }
     var showCompletionDialog by remember { mutableStateOf(false) }
 
-    // Track cards marked "Still learning" across the whole session
     val missedCardsInSession = remember { mutableStateListOf<Flashcard>() }
-    // History stack of (card, wasKnown) inside the current block for undo
     val historyStack = remember { mutableStateListOf<Pair<Flashcard, Boolean>>() }
 
     var ttsEngine by remember { mutableStateOf<TextToSpeech?>(null) }
@@ -150,7 +145,6 @@ fun FlashcardsScreen(
         com.example.quizapp.ui.components.SmartTtsHelper.speakSmart(ttsEngine, text)
     }
 
-    // Advances to the next block of 8 cards (including missed cards from previous blocks)
     val advanceToNextBlockOrFinish: () -> Unit = {
         if (nextUnseenCursor < allOrderedCards.size || missedQueue.isNotEmpty()) {
             val (nextBlock, newCursor) = SpacedRepetitionEngine.buildNextBlockOf8(
@@ -158,7 +152,6 @@ fun FlashcardsScreen(
                 startIndex = nextUnseenCursor,
                 missedQueue = missedQueue.toList()
             )
-            // Remove the cards we just pulled into the new block from missedQueue
             val pulledIds = nextBlock.map { it.id }.toSet()
             missedQueue.removeAll { it.id in pulledIds }
 
@@ -311,7 +304,6 @@ fun FlashcardsScreen(
                 .padding(innerPadding),
             horizontalAlignment = Alignment.CenterHorizontally
         ) {
-            // Segmented 8-card block progress bar
             SegmentedBlockProgressBar(
                 currentStepInBlock = currentIndex,
                 totalStepsInBlock = currentBlockCards.size.coerceAtLeast(1),
@@ -376,7 +368,6 @@ fun FlashcardsScreen(
                 }
             }
 
-            // Bottom Action Bar: Still Learning (Left), Undo (Center), Know (Right)
             Row(
                 modifier = Modifier
                     .fillMaxWidth()
@@ -600,7 +591,6 @@ fun SegmentedBlockProgressBar(
             verticalAlignment = Alignment.CenterVertically,
             horizontalArrangement = Arrangement.spacedBy(8.dp)
         ) {
-            // Left circle badge: current step in block
             Surface(
                 shape = CircleShape,
                 color = MaterialTheme.colorScheme.primaryContainer,
@@ -617,7 +607,6 @@ fun SegmentedBlockProgressBar(
                 }
             }
 
-            // Segmented pills for the block (up to 8 segments)
             Row(
                 modifier = Modifier.weight(1f),
                 horizontalArrangement = Arrangement.spacedBy(4.dp),
@@ -643,7 +632,6 @@ fun SegmentedBlockProgressBar(
                 }
             }
 
-            // Right circle badge: remaining cards after this block + in current block
             Surface(
                 shape = CircleShape,
                 color = MaterialTheme.colorScheme.surfaceContainerHighest,

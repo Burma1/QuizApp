@@ -293,6 +293,42 @@ object QuizStrings {
         AppLanguage.ES -> "Modelo de IA"
     }
 
+    fun chatCopy(lang: AppLanguage) = when (lang) {
+        AppLanguage.RU -> "Копировать"
+        AppLanguage.EN -> "Copy"
+        AppLanguage.ES -> "Copiar"
+    }
+
+    fun chatRegenerate(lang: AppLanguage) = when (lang) {
+        AppLanguage.RU -> "Сгенерировать новый ответ"
+        AppLanguage.EN -> "Regenerate response"
+        AppLanguage.ES -> "Generar nueva respuesta"
+    }
+
+    fun chatEdit(lang: AppLanguage) = when (lang) {
+        AppLanguage.RU -> "Изменить"
+        AppLanguage.EN -> "Edit"
+        AppLanguage.ES -> "Editar"
+    }
+
+    fun chatCopied(lang: AppLanguage) = when (lang) {
+        AppLanguage.RU -> "Скопировано"
+        AppLanguage.EN -> "Copied"
+        AppLanguage.ES -> "Copiado"
+    }
+
+    fun chatEditingMessage(lang: AppLanguage) = when (lang) {
+        AppLanguage.RU -> "Редактирование сообщения"
+        AppLanguage.EN -> "Editing message"
+        AppLanguage.ES -> "Editando mensaje"
+    }
+
+    fun chatCancelEdit(lang: AppLanguage) = when (lang) {
+        AppLanguage.RU -> "Отменить редактирование"
+        AppLanguage.EN -> "Cancel editing"
+        AppLanguage.ES -> "Cancelar edición"
+    }
+
     fun chatHint(lang: AppLanguage) = when (lang) {
         AppLanguage.RU -> "Напишите сообщение, поздоровайтесь или задайте вопрос..."
         AppLanguage.EN -> "Type a message, say hello, or ask a question..."
@@ -352,6 +388,23 @@ object QuizStrings {
         AppLanguage.EN -> StringResources(
             appName = "QuizApp",
             searchHint = "Search modules and terms...",
+            searchBack = "Back",
+            searchClear = "Clear",
+            searchPromptTitle = "Find a module or a term",
+            searchPromptHint = "Search by a module's title, category or description, or by a word on a card",
+            searchModulesSection = "Modules",
+            searchCardsSection = "Cards",
+            searchNothingFound = "Nothing found",
+            searchNothingFoundHint = "Check the spelling or try a different word",
+            sortTitle = "Sort",
+            sortNameAsc = "Alphabet: first letter to last",
+            sortNameDesc = "Alphabet: last letter to first",
+            sortCreatedOldest = "Created: oldest first",
+            sortCreatedNewest = "Created: newest first",
+            sortModifiedOldest = "Modified: oldest first",
+            sortModifiedNewest = "Modified: newest first",
+            createdOn = "Created",
+            modifiedOn = "Modified",
             jumpBackIn = "Continue studying",
             questionsCompleted = "completed",
             continueBtn = "Continue",
@@ -437,11 +490,48 @@ object QuizStrings {
             exportModuleBtn = "Export",
             termsInModule = "Terms",
             greatJob = "Great job!",
-            restartBtn = "Restart"
+            restartBtn = "Restart",
+            reviewCardsWord = "Cards",
+            reviewModulesWord = "Modules",
+            reviewStartAll = "Review now",
+            reviewEmptyTitle = "All caught up",
+            reviewEmptySubtitle = "No cards are due for review right now.",
+            reviewNextDue = "Next review in",
+            reviewSessionTitle = "Review",
+            reviewHowEasy = "How well did you remember?",
+            gradeAgainLabel = "Again",
+            gradeHardLabel = "Hard",
+            gradeGoodLabel = "Good",
+            gradeEasyLabel = "Easy",
+            categoryNewLabel = "New",
+            categoryLearningLabel = "Learning",
+            categoryDueLabel = "Due",
+            categoryWaitingLabel = "Scheduled",
+            reviewModuleBtn = "Review due cards",
+            reviewModuleHint = "Cards whose review time has come",
+            practiceUnlearnedBtn = "Practice unlearned",
+            practiceUnlearnedHint = "All cards not mastered yet — any time, off schedule"
         )
         AppLanguage.ES -> StringResources(
             appName = "QuizApp",
             searchHint = "Buscar módulos y términos...",
+            searchBack = "Atrás",
+            searchClear = "Borrar",
+            searchPromptTitle = "Busca un módulo o un término",
+            searchPromptHint = "Busca por título, categoría o descripción del módulo, o por una palabra de una tarjeta",
+            searchModulesSection = "Módulos",
+            searchCardsSection = "Tarjetas",
+            searchNothingFound = "No se encontró nada",
+            searchNothingFoundHint = "Revisa la ortografía o prueba otra palabra",
+            sortTitle = "Ordenar",
+            sortNameAsc = "Alfabeto: de la primera a la última letra",
+            sortNameDesc = "Alfabeto: de la última a la primera letra",
+            sortCreatedOldest = "Creación: más antiguos primero",
+            sortCreatedNewest = "Creación: más recientes primero",
+            sortModifiedOldest = "Modificación: más antiguos primero",
+            sortModifiedNewest = "Modificación: más recientes primero",
+            createdOn = "Creado",
+            modifiedOn = "Modificado",
             jumpBackIn = "Continuar estudiando",
             questionsCompleted = "completado",
             continueBtn = "Continuar",
@@ -527,14 +617,93 @@ object QuizStrings {
             exportModuleBtn = "Exportar",
             termsInModule = "Términos",
             greatJob = "¡Excelente trabajo!",
-            restartBtn = "Reiniciar"
+            restartBtn = "Reiniciar",
+            reviewCardsWord = "Tarjetas",
+            reviewModulesWord = "Módulos",
+            reviewStartAll = "Repasar ahora",
+            reviewEmptyTitle = "Todo al día",
+            reviewEmptySubtitle = "No hay tarjetas pendientes de repaso.",
+            reviewNextDue = "Próximo repaso en",
+            reviewSessionTitle = "Repaso",
+            reviewHowEasy = "¿Qué tan bien lo recordaste?",
+            gradeAgainLabel = "Otra vez",
+            gradeHardLabel = "Difícil",
+            gradeGoodLabel = "Bien",
+            gradeEasyLabel = "Fácil",
+            categoryNewLabel = "Nuevas",
+            categoryLearningLabel = "Aprendiendo",
+            categoryDueLabel = "Pendientes",
+            categoryWaitingLabel = "Programadas",
+            reviewModuleBtn = "Repasar pendientes",
+            reviewModuleHint = "Tarjetas cuyo repaso ya toca",
+            practiceUnlearnedBtn = "Practicar no aprendidas",
+            practiceUnlearnedHint = "Todas las tarjetas aún no dominadas — cuando quieras, fuera del plan"
         )
+    }
+
+    fun tutorThinking(lang: AppLanguage) = when (lang) {
+        AppLanguage.RU -> "Репетитор думает…"
+        AppLanguage.EN -> "Tutor is thinking…"
+        AppLanguage.ES -> "El tutor está pensando…"
+    }
+
+    fun tutorThinkingAttempt(lang: AppLanguage, attempt: Int) = when (lang) {
+        AppLanguage.RU -> "Репетитор думает (попытка $attempt)"
+        AppLanguage.EN -> "Tutor is thinking (attempt $attempt)"
+        AppLanguage.ES -> "El tutor está pensando (intento $attempt)"
+    }
+
+    fun tutorWorking(lang: AppLanguage) = when (lang) {
+        AppLanguage.RU -> "Работаю…"
+        AppLanguage.EN -> "Working…"
+        AppLanguage.ES -> "Trabajando…"
+    }
+
+    fun anotherModel(lang: AppLanguage) = when (lang) {
+        AppLanguage.RU -> "Другая модель"
+        AppLanguage.EN -> "Another model"
+        AppLanguage.ES -> "Otro modelo"
+    }
+
+    fun modelIdLabel(lang: AppLanguage) = when (lang) {
+        AppLanguage.RU -> "ID модели"
+        AppLanguage.EN -> "Model ID"
+        AppLanguage.ES -> "ID del modelo"
+    }
+
+    fun modelIdSupporting(lang: AppLanguage) = when (lang) {
+        AppLanguage.RU -> "Впишите точный ID модели из документации провайдера"
+        AppLanguage.EN -> "Enter the exact model ID from the provider's documentation"
+        AppLanguage.ES -> "Escribe el ID exacto del modelo de la documentación del proveedor"
+    }
+
+    fun selectModelAction(lang: AppLanguage, count: Int) = when (lang) {
+        AppLanguage.RU -> "Выбрать ($count) ▼"
+        AppLanguage.EN -> "Select ($count) ▼"
+        AppLanguage.ES -> "Elegir ($count) ▼"
     }
 }
 
 data class StringResources(
     val appName: String = "QuizApp",
     val searchHint: String = "Поиск модулей, тем, терминов...",
+    val searchBack: String = "Назад",
+    val searchClear: String = "Очистить",
+    val searchPromptTitle: String = "Найдите модуль или термин",
+    val searchPromptHint: String = "Ищите по названию, категории и описанию модуля или по слову на карточке",
+    val searchModulesSection: String = "Модули",
+    val searchCardsSection: String = "Карточки",
+    val searchNothingFound: String = "Ничего не найдено",
+    val searchNothingFoundHint: String = "Проверьте написание или попробуйте другое слово",
+    val sortTitle: String = "Сортировка",
+    val sortNameAsc: String = "Алфавит: от первой буквы к последней",
+    val sortNameDesc: String = "Алфавит: от последней буквы к первой",
+    val sortCreatedOldest: String = "Создание: сначала старые",
+    val sortCreatedNewest: String = "Создание: сначала новые",
+    val sortModifiedOldest: String = "Изменение: сначала старые",
+    val sortModifiedNewest: String = "Изменение: сначала новые",
+    val createdOn: String = "Создан",
+    val modifiedOn: String = "Изменён",
     val jumpBackIn: String = "Продолжить учебу",
     val questionsCompleted: String = "пройдено",
     val continueBtn: String = "Продолжить",
@@ -620,7 +789,27 @@ data class StringResources(
     val exportModuleBtn: String = "Экспортировать",
     val termsInModule: String = "Термины",
     val greatJob: String = "Отличная работа!",
-    val restartBtn: String = "Пройти заново"
+    val restartBtn: String = "Пройти заново",
+    val reviewCardsWord: String = "Карточек",
+    val reviewModulesWord: String = "Модулей",
+    val reviewStartAll: String = "Повторить сейчас",
+    val reviewEmptyTitle: String = "Всё повторено",
+    val reviewEmptySubtitle: String = "Карточек, срок повторения которых наступил, нет.",
+    val reviewNextDue: String = "Ближайшее повторение через",
+    val reviewSessionTitle: String = "Повторение",
+    val reviewHowEasy: String = "Как легко вы вспомнили?",
+    val gradeAgainLabel: String = "Снова",
+    val gradeHardLabel: String = "Трудно",
+    val gradeGoodLabel: String = "Хорошо",
+    val gradeEasyLabel: String = "Легко",
+    val categoryNewLabel: String = "Новые",
+    val categoryLearningLabel: String = "Изучаются",
+    val categoryDueLabel: String = "К повторению",
+    val categoryWaitingLabel: String = "Ждут срока",
+    val reviewModuleBtn: String = "Повторить по расписанию",
+    val reviewModuleHint: String = "Пришёл срок — карточки, которые пора повторить",
+    val practiceUnlearnedBtn: String = "Учить неусвоенные",
+    val practiceUnlearnedHint: String = "Все ещё не закреплённые карточки — в любое время, вне расписания"
 )
 
 val LocalStrings = androidx.compose.runtime.staticCompositionLocalOf { StringResources() }

@@ -10,6 +10,15 @@ import com.example.quizapp.data.model.AiProvider
 import com.example.quizapp.data.model.AppColorTheme
 import com.example.quizapp.data.model.AppLanguage
 import com.example.quizapp.data.model.AppThemeMode
+import com.example.quizapp.data.model.CardImageUpdate
+import com.example.quizapp.data.images.CardImageStore
+import com.example.quizapp.data.agent.AgentImageBank
+import android.util.Base64
+import java.io.OutputStream
+import com.example.quizapp.data.algorithm.ReviewQueue
+import com.example.quizapp.data.algorithm.ReviewSnapshot
+import com.example.quizapp.data.algorithm.SpacedRepetitionEngine
+import com.example.quizapp.data.model.AnkiGrade
 import com.example.quizapp.data.model.CardMasteryStatus
 import com.example.quizapp.data.model.ChatAttachment
 import com.example.quizapp.data.model.ChatAttachmentType
@@ -22,13 +31,66 @@ import com.example.quizapp.data.model.UserStudyStats
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
+import com.example.quizapp.data.agent.AgentApprovalRequest
+import com.example.quizapp.data.agent.AgentJournal
+import com.example.quizapp.data.agent.AgentLibrary
+import com.example.quizapp.data.agent.AgentListener
+import com.example.quizapp.data.agent.AgentLlm
+import com.example.quizapp.data.agent.AgentLlmException
+import com.example.quizapp.data.agent.AgentMessage
+import com.example.quizapp.data.agent.AgentPrompt
+import com.example.quizapp.data.agent.AgentRole
+import com.example.quizapp.data.agent.AgentToolbox
+import com.example.quizapp.data.agent.HttpAgentLlm
+import com.example.quizapp.data.agent.TutorAgent
+import com.example.quizapp.data.ai.AiRetryPolicy
+import com.example.quizapp.data.model.AgentApproval
+import com.example.quizapp.data.model.AgentStep
+import com.example.quizapp.data.model.AgentStepStatus
+import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.CompletableDeferred
+import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.Job
+import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.withTimeoutOrNull
+import kotlinx.coroutines.flow.combine
+import kotlinx.coroutines.flow.first
+import kotlinx.coroutines.flow.launchIn
+import kotlinx.coroutines.flow.onEach
+import kotlinx.coroutines.flow.update
+import kotlinx.coroutines.launch
+import java.util.concurrent.ConcurrentHashMap
 import org.json.JSONArray
 import org.json.JSONObject
 import java.util.UUID
 
 class QuizRepository(private val context: Context) {
+    companion object {
+        /** Как часто (мс) живой текст стриминга ответа ИИ обновляется в чате. */
+        private const val STREAM_UI_INTERVAL_MS = 60L
+
+        private const val REVIEW_CLOCK_MIN_WAIT_MS = 1_000L
+        private const val REVIEW_CLOCK_MAX_WAIT_MS = 30_000L
+
+        @Volatile
+        private var sharedInstance: QuizRepository? = null
+
+        /**
+         * Общий экземпляр на процесс. Нужен, чтобы агент, работающий в фоне, и состояние чата
+         * переживали пересоздание Activity (поворот экрана, смена темы/языка).
+         */
+        fun shared(context: Context): QuizRepository =
+            sharedInstance ?: synchronized(this) {
+                sharedInstance ?: QuizRepository(context.applicationContext).also { sharedInstance = it }
+            }
+    }
+
     private val prefs: SharedPreferences = context.getSharedPreferences("quizapp_prefs", Context.MODE_PRIVATE)
     private val aiClient = AiClient()
+
+    /** Хранилище картинок карточек: одна папка filesDir/card_images, в данных карточек — относительные пути. */
+    val imageStore = CardImageStore(context)
 
     private val _modules = MutableStateFlow<List<StudyModule>>(emptyList())
     val modules: StateFlow<List<StudyModule>> = _modules.asStateFlow()
@@ -72,10 +134,144 @@ class QuizRepository(private val context: Context) {
     private val _recentTtsLanguages = MutableStateFlow<List<String>>(emptyList())
     val recentTtsLanguages: StateFlow<List<String>> = _recentTtsLanguages.asStateFlow()
 
+    private val agentScope = CoroutineScope(SupervisorJob() + Dispatchers.Default)
+    private var agentJob: Job? = null
+    private val _agentRunning = MutableStateFlow(false)
+    val agentRunning: StateFlow<Boolean> = _agentRunning.asStateFlow()
+    private val pendingApprovals = ConcurrentHashMap<String, CompletableDeferred<Boolean>>()
+    private val undoJournals = ConcurrentHashMap<String, AgentJournal>()
+
+    /** Подмена LLM для тестов; в приложении всегда null. */
+    internal var agentLlmOverride: AgentLlm? = null
+
+    /** Подмена генератора картинок для тестов; в приложении всегда null. */
+    internal var imageGeneratorOverride: (suspend (String) -> Result<ByteArray>)? = null
+
+    /** «Часы» очереди повторений: меняются по таймеру, при возврате в приложение и на главную. */
+    private val _reviewClockMs = MutableStateFlow(System.currentTimeMillis())
+
+    private val _reviewSnapshot = MutableStateFlow(ReviewSnapshot())
+
+    /**
+     * Актуальная очередь повторений по ВСЕМ модулям. Пересчитывается при любом изменении
+     * модулей/прогресса и при наступлении срока повторения (по сохранённым временным меткам,
+     * без фоновой службы). Сравнение со временем делает только [ReviewQueue].
+     */
+    val reviewSnapshot: StateFlow<ReviewSnapshot> = _reviewSnapshot.asStateFlow()
+
+    /**
+     * Модули, которые пользователь убрал из «Требуют повторения» («Не показывать сейчас» на главной).
+     * Для очереди повторений они считаются «не выбранными для заучивания»: их карточки не попадают
+     * ни в блок на главной, ни в «Повторить сейчас», ни в уведомления — пока пользователь сам не вернёт модуль.
+     * Хранится на устройстве, срока действия нет.
+     */
+    private val _reviewExcluded = MutableStateFlow(loadReviewExcluded())
+    val reviewExcludedModuleIds: StateFlow<Set<String>> = _reviewExcluded.asStateFlow()
+
     init {
         loadSettings()
         initDefaultModules()
         initInitialChat()
+        cleanupOrphanImagesAsync()
+        _reviewSnapshot.value = ReviewQueue.build(_modules.value, _reviewClockMs.value, _reviewExcluded.value)
+        startReviewQueue()
+    }
+
+    /** Пересобирает очередь при каждом изменении модулей или «часов» и сама двигает «часы» к ближайшему сроку. */
+    private fun startReviewQueue() {
+        combine(_modules, _reviewClockMs, _reviewExcluded) { mods, now, excluded ->
+            ReviewQueue.build(mods, now, excluded)
+        }
+            .onEach { _reviewSnapshot.value = it }
+            .launchIn(agentScope)
+        agentScope.launch {
+            while (true) {
+                _reviewClockMs.value = System.currentTimeMillis()
+                val now = _reviewClockMs.value
+                val next = _reviewSnapshot.value.nextDueTimestamp
+                val untilNext = if (next != null) next - now else REVIEW_CLOCK_MAX_WAIT_MS
+                // Спим до ближайшего срока, но просыпаемся раньше, если ближайший срок изменился
+                // (например, карточке только что назначен короткий шаг повторного изучения).
+                withTimeoutOrNull(untilNext.coerceIn(REVIEW_CLOCK_MIN_WAIT_MS, REVIEW_CLOCK_MAX_WAIT_MS)) {
+                    _reviewSnapshot.first { it.nextDueTimestamp != next }
+                }
+            }
+        }
+    }
+
+    /**
+     * Принудительно обновляет «часы» очереди: вызывать при запуске/возврате в приложение
+     * и при входе на главный экран (таймер мог не сработать, пока устройство спало).
+     */
+    fun refreshReviewClock() {
+        _reviewClockMs.value = System.currentTimeMillis()
+    }
+
+    /** Синхронный расчёт очереди «прямо сейчас» (для старта сессии и тестов; не зависит от фонового сбора). */
+    fun currentReviewSnapshot(nowMs: Long = System.currentTimeMillis()): ReviewSnapshot =
+        ReviewQueue.build(_modules.value, nowMs, _reviewExcluded.value)
+
+    /**
+     * Карточки для сессии повторения: из всех модулей (moduleId == null) или из одного.
+     * У каждой карточки [Flashcard.moduleId] — id модуля, где она реально лежит.
+     * Список фиксируется в момент вызова. «Все модули» не включает убранные из повторений;
+     * конкретный модуль (кнопка на его экране) можно повторить всегда.
+     */
+    fun startReviewSession(moduleId: String? = null, nowMs: Long = System.currentTimeMillis()): List<Flashcard> =
+        if (moduleId == null) {
+            ReviewQueue.sessionCards(currentReviewSnapshot(nowMs))
+        } else {
+            ReviewQueue.sessionCards(ReviewQueue.build(_modules.value, nowMs), moduleId)
+        }
+
+    /** Убрать модуль из «Требуют повторения»: он остаётся в библиотеке, а его карточки — в самом модуле. */
+    fun excludeModuleFromReview(moduleId: String) {
+        persistReviewExcluded(_reviewExcluded.value + moduleId)
+    }
+
+    /** Вернуть модуль в «Требуют повторения». */
+    fun restoreModuleToReview(moduleId: String) {
+        persistReviewExcluded(_reviewExcluded.value - moduleId)
+    }
+
+    /** Вернуть в «Требуют повторения» все убранные модули. */
+    fun restoreAllExcludedReviewModules() {
+        persistReviewExcluded(emptySet())
+    }
+
+    private fun persistReviewExcluded(ids: Set<String>) {
+        _reviewExcluded.value = ids
+        val arr = JSONArray()
+        ids.forEach { arr.put(it) }
+        prefs.edit().putString("review_excluded_ids_json", arr.toString()).apply()
+    }
+
+    private fun loadReviewExcluded(): Set<String> {
+        val raw = prefs.getString("review_excluded_ids_json", null) ?: return emptySet()
+        return try {
+            val arr = JSONArray(raw)
+            (0 until arr.length()).map { arr.getString(it) }.toSet()
+        } catch (_: Exception) {
+            emptySet()
+        }
+    }
+
+    /** Пути всех картинок, на которые сейчас ссылаются карточки. */
+    private fun referencedImagePaths(): List<String> =
+        _modules.value
+            .flatMap { m -> m.cards.mapNotNull { it.imagePath } }
+            .filter { CardImageStore.isValidPath(it) }
+            .distinct()
+
+    /** Фоновая уборка файлов, на которые не ссылается ни одна карточка (старше суток). */
+    private fun cleanupOrphanImagesAsync() {
+        val referenced = referencedImagePaths().toSet()
+        agentScope.launch(Dispatchers.IO) {
+            try {
+                imageStore.deleteOrphans(referenced)
+            } catch (_: Exception) {
+            }
+        }
     }
 
     private fun loadUserStats(): UserStudyStats {
@@ -118,7 +314,8 @@ class QuizRepository(private val context: Context) {
         }
 
         val finalProfiles = if (loadedProfiles.isNotEmpty()) {
-            loadedProfiles.sortedBy { it.orderNumber }
+            // Номера всегда идут подряд 1, 2, 3… по текущему порядку (раньше после удалений оставались «дыры»).
+            loadedProfiles.sortedBy { it.orderNumber }.renumbered()
         } else {
             listOf(defaultInitialProfile)
         }
@@ -128,7 +325,8 @@ class QuizRepository(private val context: Context) {
         val chosen = finalProfiles.find { it.id == activeId } ?: finalProfiles.first()
         _activeProfile.value = chosen
 
-        if (loadedProfiles.isEmpty()) {
+        if (loadedProfiles.isEmpty() || finalProfiles != loadedProfiles) {
+            // Сохраняем и «выровненную» нумерацию, чтобы в файле данных не оставались старые номера.
             persistAiProfiles(finalProfiles, chosen.id)
         }
 
@@ -176,6 +374,13 @@ class QuizRepository(private val context: Context) {
         persistRecentTtsLanguages(emptyList())
     }
 
+    /** Выбранная сортировка модулей в библиотеке (ключ enum, хранится как строка). */
+    fun getLibrarySortOrderKey(): String = prefs.getString("library_sort_order", "").orEmpty()
+
+    fun setLibrarySortOrderKey(key: String) {
+        prefs.edit().putString("library_sort_order", key).apply()
+    }
+
     private fun loadFolderOrder(): List<String> {
         val raw = prefs.getString("folder_order_json", null) ?: return emptyList()
         val result = mutableListOf<String>()
@@ -218,10 +423,11 @@ class QuizRepository(private val context: Context) {
         name: String,
         provider: AiProvider,
         apiKey: String,
-        modelId: String
+        modelId: String,
+        fetchedModels: List<String> = emptyList()
     ): AiProfile {
         val current = _aiProfiles.value
-        val nextOrderNumber = (current.maxOfOrNull { it.orderNumber } ?: 0) + 1
+        val nextOrderNumber = current.size + 1
         val cleanName = name.trim().ifBlank { "Профиль #${nextOrderNumber}" }
         val cleanModel = modelId.trim().ifBlank { provider.defaultModel }
 
@@ -231,26 +437,31 @@ class QuizRepository(private val context: Context) {
             name = cleanName,
             provider = provider,
             apiKey = apiKey.trim(),
-            modelId = cleanModel
+            modelId = cleanModel,
+            fetchedModels = fetchedModels.map { it.trim() }.filter { it.isNotBlank() }.distinct()
         )
-        val updatedList = (current + newProfile).sortedBy { it.orderNumber }
+        val updatedList = (current + newProfile).renumbered()
         _aiProfiles.value = updatedList
-        _activeProfile.value = newProfile
+        _activeProfile.value = updatedList.first { it.id == newProfile.id }
         persistAiProfiles(updatedList, newProfile.id)
-        return newProfile
+        return updatedList.first { it.id == newProfile.id }
     }
 
     fun updateAiProfile(updated: AiProfile) {
         val current = _aiProfiles.value.toMutableList()
         val idx = current.indexOfFirst { it.id == updated.id }
         if (idx >= 0) {
+            // Позицию и номер профиля определяет список, а не копия из диалога редактирования (она могла устареть).
+            val position = current[idx].orderNumber
             val sanitized = updated.copy(
-                name = updated.name.trim().ifBlank { "Профиль #${updated.orderNumber}" },
+                orderNumber = position,
+                name = updated.name.trim().ifBlank { "Профиль #$position" },
                 apiKey = updated.apiKey.trim(),
-                modelId = updated.modelId.trim().ifBlank { updated.provider.defaultModel }
+                modelId = updated.modelId.trim().ifBlank { updated.provider.defaultModel },
+                fetchedModels = updated.fetchedModels.map { it.trim() }.filter { it.isNotBlank() }.distinct()
             )
             current[idx] = sanitized
-            val sorted = current.sortedBy { it.orderNumber }
+            val sorted: List<AiProfile> = current
             _aiProfiles.value = sorted
             if (_activeProfile.value.id == sanitized.id) {
                 _activeProfile.value = sanitized
@@ -259,10 +470,30 @@ class QuizRepository(private val context: Context) {
         }
     }
 
+    /**
+     * Сразу сохраняет список моделей, загруженный с сервера, в данные приложения для профиля.
+     * Если провайдер профиля уже другой (его меняют в открытом диалоге), список не пишем:
+     * он запишется вместе с профилем при нажатии «Сохранить».
+     */
+    fun saveFetchedModels(profileId: String, provider: AiProvider, models: List<String>) {
+        val current = _aiProfiles.value
+        val target = current.find { it.id == profileId } ?: return
+        if (target.provider != provider) return
+        val clean = models.map { it.trim() }.filter { it.isNotBlank() }.distinct()
+        if (clean == target.fetchedModels) return
+        val updatedProfile = target.copy(fetchedModels = clean)
+        val updatedList = current.map { if (it.id == profileId) updatedProfile else it }
+        _aiProfiles.value = updatedList
+        if (_activeProfile.value.id == profileId) {
+            _activeProfile.value = updatedProfile
+        }
+        persistAiProfiles(updatedList, _activeProfile.value.id)
+    }
+
     fun deleteAiProfile(profileId: String) {
         val remaining = _aiProfiles.value.filter { it.id != profileId }
         val finalProfiles = if (remaining.isNotEmpty()) {
-            remaining.sortedBy { it.orderNumber }
+            remaining.renumbered()
         } else {
             listOf(defaultInitialProfile)
         }
@@ -275,6 +506,27 @@ class QuizRepository(private val context: Context) {
         _activeProfile.value = newActive
         persistAiProfiles(finalProfiles, newActive.id)
     }
+
+    /**
+     * Новый порядок профилей ИИ (перенос пальцем в настройках). [orderedIds] — id в желаемом порядке;
+     * профили, которых в нём нет, остаются в конце в прежнем порядке. Номера пересчитываются: 1, 2, 3…
+     */
+    fun reorderAiProfiles(orderedIds: List<String>) {
+        val current = _aiProfiles.value
+        val byId = current.associateBy { it.id }
+        val head = orderedIds.distinct().mapNotNull { byId[it] }
+        val tail = current.filter { p -> head.none { it.id == p.id } }
+        val reordered = (head + tail).renumbered()
+        if (reordered == current) return
+        _aiProfiles.value = reordered
+        val active = reordered.find { it.id == _activeProfile.value.id } ?: reordered.first()
+        _activeProfile.value = active
+        persistAiProfiles(reordered, active.id)
+    }
+
+    /** Номера профилей = позиция в списке + 1. */
+    private fun List<AiProfile>.renumbered(): List<AiProfile> =
+        mapIndexed { i, p -> if (p.orderNumber == i + 1) p else p.copy(orderNumber = i + 1) }
 
     fun selectAiProfile(profileId: String) {
         val target = _aiProfiles.value.find { it.id == profileId } ?: return
@@ -301,6 +553,7 @@ class QuizRepository(private val context: Context) {
                     put("provider", p.provider.name)
                     put("apiKey", p.apiKey)
                     put("modelId", p.modelId)
+                    put("fetchedModels", JSONArray().also { a -> p.fetchedModels.forEach { m -> a.put(m) } })
                 }
             )
         }
@@ -327,6 +580,13 @@ class QuizRepository(private val context: Context) {
                 val name = obj.optString("name").ifBlank { "Профиль #$orderNumber" }
                 val apiKey = obj.optString("apiKey", "")
                 val modelId = obj.optString("modelId", provider.defaultModel).ifBlank { provider.defaultModel }
+                val fetchedModels = mutableListOf<String>()
+                obj.optJSONArray("fetchedModels")?.let { a ->
+                    for (j in 0 until a.length()) {
+                        val m = a.optString(j).trim()
+                        if (m.isNotBlank() && m !in fetchedModels) fetchedModels.add(m)
+                    }
+                }
 
                 list.add(
                     AiProfile(
@@ -335,7 +595,8 @@ class QuizRepository(private val context: Context) {
                         name = name,
                         provider = provider,
                         apiKey = apiKey,
-                        modelId = modelId
+                        modelId = modelId,
+                        fetchedModels = fetchedModels
                     )
                 )
             }
@@ -370,21 +631,34 @@ class QuizRepository(private val context: Context) {
             .filter { it.id !in deletedIds }
             .map { modifiedSeedsById[it.id] ?: it }
         val categoryOverrides = loadCategoryOverrides()
-        val combinedRaw = applySavedCardProgress(customList + seedList).map { mod ->
+        val lastOpenedMap = loadLastOpenedMap()
+        val combinedRaw = applySavedCardProgress(customList + seedList).map { it.withSanitizedSchedules() }.map { mod ->
             val override = categoryOverrides[mod.id]
-            if (!override.isNullOrBlank()) mod.copy(category = override) else mod
+            val withCategory = if (!override.isNullOrBlank()) mod.copy(category = override) else mod
+            val openedAt = lastOpenedMap[mod.id]
+            if (openedAt != null) withCategory.copy(lastOpenedTimestamp = openedAt) else withCategory
         }
+        val stabilizedRaw = stabilizeSeedTimestamps(combinedRaw, modifiedSeedsById.keys)
         val savedModuleOrder = loadModuleOrderIds()
         val combined = if (savedModuleOrder.isNotEmpty()) {
-            val byId = combinedRaw.associateBy { it.id }
+            val byId = stabilizedRaw.associateBy { it.id }
             val ordered = savedModuleOrder.mapNotNull { byId[it] }
-            val remaining = combinedRaw.filter { it.id !in savedModuleOrder.toSet() }
+            val remaining = stabilizedRaw.filter { it.id !in savedModuleOrder.toSet() }
             ordered + remaining
         } else {
-            combinedRaw
+            stabilizedRaw
         }
         _modules.value = combined
         syncFolderOrderWithModules(combined, _customFolders.value)
+    }
+
+    /**
+     * Приводит SM-2-поля всех карточек модуля к допустимым значениям. Прогресс не сбрасывается,
+     * нулевое расписание (старые данные) остаётся нулевым — «выдуманных» сроков повторения нет.
+     */
+    private fun StudyModule.withSanitizedSchedules(): StudyModule {
+        val fixed = cards.map { SpacedRepetitionEngine.sanitize(it) }
+        return if (fixed == cards) this else copy(cards = fixed)
     }
 
     private fun loadModuleOrderIds(): List<String> {
@@ -456,7 +730,7 @@ class QuizRepository(private val context: Context) {
         val root = JSONObject()
         modulesList.forEach { mod ->
             mod.cards.forEach { c ->
-                if (c.masteryScore > 0 || c.isMastered || c.needsReview || c.isStarred || c.reviewCount > 0 || c.lastStudiedTimestamp > 0L || c.repetitions > 0 || c.lapses > 0) {
+                if (c.masteryScore > 0 || c.isMastered || c.needsReview || c.isStarred || c.reviewCount > 0 || c.lastStudiedTimestamp > 0L || c.repetitions > 0 || c.lapses > 0 || c.nextReviewTimestamp > 0L || c.intervalDays > 0) {
                     val key = "${mod.id}:${c.id}"
                     root.put(
                         key,
@@ -485,23 +759,31 @@ class QuizRepository(private val context: Context) {
         prefs.edit().putString("card_progress_json", root.toString()).apply()
     }
 
+    private fun greetingMessage(id: String, text: String) = ChatMessage(
+        id = id,
+        text = text,
+        isUser = false,
+        timestamp = System.currentTimeMillis()
+    )
+
     private fun initInitialChat() {
-        val initialGreeting = ChatMessage(
-            id = "msg_0",
-            text = "### Привет! Я твой ИИ-репетитор в **QuizApp**\n\n" +
-                "Спрашивай меня обо всём: грамматика языков, формулы, исторические факты или медицина.\n\n" +
-                "- Объясню сложную тему простыми словами\n" +
-                "- Создам карточки прямо из нашего диалога",
-            isUser = false,
-            timestamp = System.currentTimeMillis()
+        _chatMessages.value = listOf(
+            greetingMessage(
+                "msg_0",
+                "### Привет! Я твой ИИ-репетитор в **QuizApp**\n\n" +
+                    "Я не только отвечаю на вопросы — я умею работать с твоей библиотекой:\n\n" +
+                    "- покажу папки и модули, найду нужные карточки\n" +
+                    "- создам модули из темы, текста, фото или файла\n" +
+                    "- исправлю и дополню карточки сразу в нескольких модулях\n" +
+                    "- наведу порядок: переименую, перенесу по папкам\n\n" +
+                    "Все изменения можно отменить, а удаление я делаю только после твоего подтверждения."
+            )
         )
-        _chatMessages.value = listOf(initialGreeting)
     }
 
     fun addChatMessage(
         text: String,
         isUser: Boolean,
-        suggestedCards: List<Pair<String, String>> = emptyList(),
         attachments: List<ChatAttachment> = emptyList()
     ): ChatMessage {
         val msg = ChatMessage(
@@ -509,589 +791,459 @@ class QuizRepository(private val context: Context) {
             text = text,
             isUser = isUser,
             timestamp = System.currentTimeMillis(),
-            suggestedCards = suggestedCards,
             attachments = attachments
         )
-        _chatMessages.value = _chatMessages.value + msg
+        _chatMessages.update { it + msg }
         return msg
     }
 
-    fun markChatMessageModuleSaved(messageId: String, module: StudyModule) {
-        saveModule(module)
-        _chatMessages.value = _chatMessages.value.map { msg ->
-            if (msg.id == messageId) {
-                msg.copy(
-                    createdModuleId = module.id,
-                    createdModuleTitle = module.title
-                )
-            } else msg
-        }
-    }
-
-    private fun extractRemainderAfterKeyword(text: String, vararg keywords: String): String {
-        val lower = text.lowercase()
-        for (kw in keywords) {
-            val idx = lower.indexOf(kw.lowercase())
-            if (idx >= 0) {
-                return text.substring(idx + kw.length).trim()
-            }
-        }
-        return text.trim()
-    }
-
-    private fun parseExplicitCardsFromText(rawText: String, moduleId: String): List<Flashcard> {
-        val cards = mutableListOf<Flashcard>()
-        val contentToParse = if (rawText.contains("(") && rawText.contains(")")) {
-            rawText.substringAfter("(").substringBeforeLast(")")
-        } else {
-            rawText
-        }
-        val segments = contentToParse.split(Regex("[\n,;]")).map { it.trim() }.filter { it.isNotBlank() }
-        for (seg in segments) {
-            val parts = if (seg.contains(" - ")) {
-                seg.split(" - ", limit = 2)
-            } else if (seg.contains(" — ")) {
-                seg.split(" — ", limit = 2)
-            } else if (seg.contains(":")) {
-                seg.split(":", limit = 2)
-            } else if (seg.contains("–")) {
-                seg.split("–", limit = 2)
-            } else {
-                null
-            }
-            if (parts != null && parts.size == 2 && parts[0].trim().isNotBlank() && parts[1].trim().isNotBlank()) {
-                cards.add(
-                    Flashcard(
-                        id = UUID.randomUUID().toString(),
-                        moduleId = moduleId,
-                        term = parts[0].trim().trim('•', '-', '*', '(', ')'),
-                        definition = parts[1].trim().trim('(', ')')
-                    )
-                )
-            }
-        }
-        return cards
+    private fun updateChatMessage(id: String, transform: (ChatMessage) -> ChatMessage) {
+        _chatMessages.update { list -> list.map { if (it.id == id) transform(it) else it } }
     }
 
     fun clearChatHistory() {
-        val initialGreeting = ChatMessage(
-            id = "msg_" + UUID.randomUUID().toString(),
-            text = "### Диалог очищен 🔄\n\nЯ готов ответить на новые вопросы или создать новые учебные карточки по любой теме!",
-            isUser = false,
-            timestamp = System.currentTimeMillis()
+        stopAgent()
+        undoJournals.clear()
+        _chatMessages.value = listOf(
+            greetingMessage(
+                "msg_" + UUID.randomUUID().toString(),
+                "### Диалог очищен 🔄\n\nЯ готов ответить на вопросы или поработать с твоей библиотекой карточек."
+            )
         )
-        _chatMessages.value = listOf(initialGreeting)
     }
 
-    private fun extractTopicAndTitle(text: String): Pair<String, String> {
-        val clean = text.trim()
-        val afterKeywords = extractRemainderAfterKeyword(
-            clean,
-            "создай карточки по теме", "создать карточки по теме", "сделай карточки по теме",
-            "создай карточки на тему", "создать карточки на тему", "сделай карточки на тему",
-            "создай карточки по", "создать карточки по", "сделай карточки по",
-            "создай карточки для", "создать карточки для", "сделай карточки для",
-            "дай карточки по", "дай мне карточки", "дай карточки", "дай",
-            "покажи карточки", "составь карточки", "составить карточки", "сформируй карточки",
-            "создай карточки", "создать карточки", "сделай карточки", "сделать карточки",
-            "сгенерируй карточки", "сгенерировать карточки",
-            "создай модуль", "создать модуль", "сделай модуль", "сделать модуль",
-            "create cards for", "create cards about", "create cards", "create module"
-        ).trim(':', ' ', '"', '«', '»')
-
-        val rawTitle = afterKeywords
-            .substringBefore(":")
-            .substringBefore("(")
-            .substringBefore("\n")
-            .trim()
-            .trim('"', '«', '»')
-        val cleanTitleCandidate = rawTitle
-            .removePrefix("абсолютно все ")
-            .removePrefix("абсолютно всё ")
-            .removePrefix("все ")
-            .removePrefix("всё ")
-            .removePrefix("много ")
-            .trim()
-
-        val finalTitle = if (cleanTitleCandidate.isNotBlank() && cleanTitleCandidate.length <= 40) {
-            cleanTitleCandidate.replaceFirstChar { if (it.isLowerCase()) it.titlecase() else it.toString() }
-        } else if (cleanTitleCandidate.length > 40) {
-            cleanTitleCandidate.take(38).trim() + "…"
-        } else {
-            "Новые карточки"
+    /** Запускает агента в фоне: работа продолжается, даже если пользователь ушёл с экрана чата. */
+    fun sendToAgent(userText: String, attachments: List<ChatAttachment> = emptyList()) {
+        if (!_agentRunning.compareAndSet(false, true)) return
+        agentJob = agentScope.launch {
+            try {
+                askAiTutor(userText, attachments)
+            } finally {
+                _agentRunning.value = false
+            }
         }
-        val topic = afterKeywords.substringAfter(":", "").trim().ifBlank { afterKeywords }
-        return finalTitle to topic
     }
 
+    /**
+     * Обрезает историю чата до [keepCount] первых сообщений. Если в удаляемой части есть ответ агента
+     * с изменениями библиотеки (доступен откат), эти изменения откатываются, чтобы повторный запуск
+     * не продублировал уже созданные модули и карточки.
+     */
+    private fun truncateChatTo(keepCount: Int) {
+        val current = _chatMessages.value
+        if (keepCount >= current.size) return
+        current.drop(keepCount).forEach { removed ->
+            undoJournals.remove(removed.id)?.undoAll()
+        }
+        _chatMessages.value = current.take(keepCount)
+    }
+
+    /**
+     * Генерирует новый ответ на последний запрос пользователя: последний ответ ИИ заменяется новым.
+     * Работает только для последнего ответа (иначе пришлось бы стирать более новые реплики).
+     */
+    fun regenerateLastReply() {
+        if (_agentRunning.value) return
+        val list = _chatMessages.value
+        val aiIdx = list.lastIndex
+        if (aiIdx < 1) return
+        val ai = list[aiIdx]
+        val user = list[aiIdx - 1]
+        if (ai.isUser || ai.isGenerating || ai.id.startsWith("msg_") || !user.isUser) return
+        truncateChatTo(aiIdx - 1)
+        sendToAgent(user.text, user.attachments)
+    }
+
+    /**
+     * Меняет сообщение пользователя: оно и всё, что после него, удаляются из диалога,
+     * после чего исправленный запрос отправляется заново.
+     */
+    fun editUserMessage(messageId: String, newText: String, newAttachments: List<ChatAttachment>) {
+        if (_agentRunning.value) return
+        val idx = _chatMessages.value.indexOfFirst { it.id == messageId }
+        if (idx < 0 || !_chatMessages.value[idx].isUser) return
+        if (newText.isBlank() && newAttachments.isEmpty()) return
+        truncateChatTo(idx)
+        sendToAgent(newText, newAttachments)
+    }
+
+    /** Останавливает агента. Уже сделанные изменения остаются и могут быть отменены кнопкой «Отменить». */
+    fun stopAgent() {
+        agentJob?.cancel()
+        pendingApprovals.values.forEach { it.complete(false) }
+        pendingApprovals.clear()
+    }
+
+    fun resolveAgentApproval(approvalId: String, approved: Boolean) {
+        pendingApprovals.remove(approvalId)?.complete(approved)
+    }
+
+    /** Откатывает все изменения библиотеки, сделанные агентом в сообщении [messageId] (только последний запуск). */
+    fun undoAgentChanges(messageId: String) {
+        val journal = undoJournals.remove(messageId) ?: return
+        journal.undoAll()
+        updateChatMessage(messageId) { it.copy(canUndo = false, isUndone = true) }
+    }
+
+    private inner class RepoLibrary : AgentLibrary {
+        override fun modules(): List<StudyModule> = _modules.value
+
+        override fun folders(): List<String> = getOrderedLibraryFolders()
+
+        override fun applyBatch(upserts: List<StudyModule>, deleteIds: Set<String>, undeleteIds: Set<String>) {
+            applyLibraryBatch(upserts, deleteIds, undeleteIds)
+        }
+
+        override fun createFolder(name: String) {
+            this@QuizRepository.createFolder(name)
+        }
+
+        override fun renameFolder(oldName: String, newName: String) {
+            this@QuizRepository.renameFolder(oldName, newName)
+        }
+    }
+
+    /**
+     * Атомарно применяет пакет изменений библиотеки одним проходом сохранения
+     * (в отличие от серии вызовов [saveModule], которые пишут всё на каждый модуль).
+     */
+    internal fun applyLibraryBatch(
+        upserts: List<StudyModule>,
+        deleteIds: Set<String>,
+        undeleteIds: Set<String> = emptySet()
+    ) {
+        if (upserts.isEmpty() && deleteIds.isEmpty() && undeleteIds.isEmpty()) return
+
+        if (deleteIds.isNotEmpty() || undeleteIds.isNotEmpty()) {
+            val deleted = prefs.getString("deleted_module_ids", "")
+                .orEmpty()
+                .split(",")
+                .map { it.trim() }
+                .filter { it.isNotBlank() }
+                .toMutableSet()
+            deleted.removeAll(undeleteIds)
+            deleted.addAll(deleteIds)
+            prefs.edit().putString("deleted_module_ids", deleted.joinToString(",")).apply()
+        }
+
+        val overrides = loadCategoryOverrides().toMutableMap()
+        deleteIds.forEach { overrides.remove(it) }
+        val remaining = _modules.value.filter { it.id !in deleteIds }
+        val existingIds = remaining.map { it.id }.toSet()
+
+        val replacements = HashMap<String, StudyModule>()
+        val created = mutableListOf<StudyModule>()
+        val existingById = remaining.associateBy { it.id }
+        val batchNow = System.currentTimeMillis()
+        for (m in upserts) {
+            val category = m.category.trim().ifBlank { "Общее" }
+            val normalized = m.copy(category = category)
+                .withModifiedStamp(existingById[m.id], batchNow)
+            overrides[normalized.id] = category
+            if (normalized.id in existingIds) replacements[normalized.id] = normalized else created.add(normalized)
+        }
+        val current = created + remaining.map { replacements[it.id] ?: it }
+
+        _modules.value = current
+        persistCategoryOverrides(overrides)
+        if (deleteIds.isNotEmpty()) {
+            persistLastOpenedMap(loadLastOpenedMap().filterKeys { it !in deleteIds })
+        }
+        persistCustomModules(current.filter { !it.id.startsWith("seed_") })
+        persistModifiedSeedModules(current.filter { it.id.startsWith("seed_") })
+        persistCardProgress(current)
+        persistModuleOrderIds(current)
+        syncFolderOrderWithModules(current, _customFolders.value)
+    }
+
+    /** Прошлые реплики диалога в формате агента (только текст + краткий журнал действий). */
+    private fun imageAttachments(attachments: List<ChatAttachment>): List<ChatAttachment> =
+        attachments.filter { it.type == ChatAttachmentType.IMAGE && !it.base64Data.isNullOrBlank() }
+
+    /** Выдаёт фото из вложений ссылки photo_N, по которым агент сможет привязать их к карточкам. */
+    private fun registerImages(bank: AgentImageBank, attachments: List<ChatAttachment>) {
+        imageAttachments(attachments).forEach { bank.registerUserImage(it.id, it.name, it.base64Data.orEmpty()) }
+    }
+
+    /** Добавляет к тексту сообщения пометку со ссылками на прикреплённые фото. */
+    private fun withImageRefs(text: String, bank: AgentImageBank, attachments: List<ChatAttachment>): String {
+        val refs = imageAttachments(attachments).mapNotNull { att -> bank.refFor(att.id)?.let { it to att.name } }
+        if (refs.isEmpty()) return text
+        val list = refs.joinToString(", ") { "${it.first} («${it.second}»)" }
+        return text + "\n\n[Пометка приложения: фото в этом сообщении — $list. Ссылку photo_N можно указать в image_ref карточки, " +
+            "но ТОЛЬКО если пользователь просит добавить эти фото/картинки на карточки. " +
+            "Если фото — лишь источник материала (конспект, страница учебника, скан), создавай обычные карточки без картинок.]"
+    }
+
+    private fun buildAgentHistory(bank: AgentImageBank): List<AgentMessage> {
+        val valid = _chatMessages.value
+            .filter {
+                !it.isGenerating &&
+                    !it.id.startsWith("msg_") &&
+                    (it.text.isNotBlank() || it.attachments.isNotEmpty()) &&
+                    !it.text.startsWith("⚠️")
+            }
+            .takeLast(20)
+        val mediaFromIndex = (valid.size - 2).coerceAtLeast(0)
+        val result = ArrayList<AgentMessage>()
+        valid.forEachIndexed { idx, m ->
+            if (m.isUser) {
+                registerImages(bank, m.attachments)
+                result.add(
+                    AgentMessage.user(
+                        withImageRefs(m.text, bank, m.attachments),
+                        m.attachments,
+                        includeMedia = idx >= mediaFromIndex,
+                        isHistorical = true
+                    )
+                )
+            } else {
+                result.add(AgentMessage.assistant(assistantHistoryText(m)))
+            }
+        }
+        // Диалог для Gemini и Anthropic должен начинаться с реплики пользователя.
+        return result.dropWhile { it.role != AgentRole.USER }
+    }
+
+    private fun assistantHistoryText(m: ChatMessage): String {
+        val actions = m.steps
+            .filter { it.tool != "note" && it.status == AgentStepStatus.DONE && !it.detail.isNullOrBlank() }
+            .take(8)
+        if (actions.isEmpty()) return m.text
+        val log = actions.joinToString("; ") { "${it.title}: ${it.detail}" }
+        return m.text + "\n\n[Действия агента в этом ответе: $log]"
+    }
+
+    /** Буфер стриминга: накапливает текст и решает, когда пора обновить UI (не чаще раза в [STREAM_UI_INTERVAL_MS]). */
+    private class StreamBuffer {
+        private val sb = StringBuilder()
+        private var lastPublishedAt = 0L
+
+        /** Возвращает текст для публикации в UI или null, если рано (первая порция публикуется сразу). */
+        @Synchronized
+        fun append(delta: String): String? {
+            sb.append(delta)
+            val now = System.currentTimeMillis()
+            if (now - lastPublishedAt < STREAM_UI_INTERVAL_MS) return null
+            lastPublishedAt = now
+            return sb.toString()
+        }
+
+        @Synchronized
+        fun snapshot(): String = sb.toString()
+
+        @Synchronized
+        fun clear() {
+            sb.setLength(0)
+            lastPublishedAt = 0L
+        }
+    }
+
+    private fun finishRunMessage(msgId: String, text: String, journal: AgentJournal? = null) {
+        val existingIds = _modules.value.map { it.id }.toSet()
+        val touched = journal?.touched.orEmpty().filter { it.id in existingIds }
+        val canUndo = journal?.hasChanges == true
+        if (canUndo && journal != null) undoJournals[msgId] = journal
+        updateChatMessage(msgId) { m ->
+            m.copy(
+                text = text,
+                isGenerating = false,
+                approval = null,
+                retryAttempt = 0,
+                steps = m.steps.map { s ->
+                    if (s.status == AgentStepStatus.RUNNING || s.status == AgentStepStatus.AWAITING_APPROVAL) {
+                        s.copy(status = AgentStepStatus.ERROR, detail = "Прервано")
+                    } else s
+                },
+                touchedModules = touched,
+                canUndo = canUndo
+            )
+        }
+    }
+
+    private fun fallbackSummary(msgId: String): String {
+        val steps = _chatMessages.value.firstOrNull { it.id == msgId }?.steps.orEmpty()
+            .filter { it.tool != "note" && it.status == AgentStepStatus.DONE }
+        if (steps.isEmpty()) {
+            return "⚠️ Модель вернула пустой ответ. Попробуйте переформулировать запрос."
+        }
+        return "Готово.\n\n" + steps.joinToString("\n") { s ->
+            if (s.detail.isNullOrBlank()) "- ${s.title}" else "- ${s.title}: ${s.detail}"
+        }
+    }
+
+    /**
+     * Один запрос пользователя к агенту: цикл «модель → инструменты → модель → …» до финального ответа.
+     * Подвешивается на время работы (и на ожидание подтверждений), поэтому в тестах его можно просто await-ить.
+     */
     suspend fun askAiTutor(userText: String, attachments: List<ChatAttachment> = emptyList()) {
-        val previousHistory = _chatMessages.value
-            .filter { !it.isGenerating && (it.text.isNotBlank() || it.attachments.isNotEmpty()) && !it.text.startsWith("⚠️") }
-            .takeLast(16)
-            .map { AiChatTurn(text = it.text, isUser = it.isUser, attachments = it.attachments) }
-
-        val displayUserText = userText.trim()
-        addChatMessage(displayUserText, isUser = true, attachments = attachments)
-        val generatingMsg = ChatMessage(
-            id = "gen_" + UUID.randomUUID(),
-            text = "...",
-            isUser = false,
-            isGenerating = true
-        )
-        _chatMessages.value = _chatMessages.value + generatingMsg
-
+        val text = userText.trim()
         val profile = _activeProfile.value
-        val trimmed = displayUserText
-        val lower = trimmed.lowercase()
-        val isTestEnv = Build.FINGERPRINT.equals("robolectric", ignoreCase = true)
+        val runMsgId = "agent_" + UUID.randomUUID().toString()
 
-        // 1. Fast local handler: Simple explicit delete module (no attachments)
-        if (attachments.isEmpty() &&
-            (lower.startsWith("удали модуль") || lower.startsWith("удалить модуль") || lower.startsWith("delete module"))
-        ) {
-            val candidate = extractRemainderAfterKeyword(trimmed, "модуль", "module").trim('"', '«', '»', '\'')
-            val found = _modules.value.find {
-                it.title.contains(candidate, ignoreCase = true) || it.id.equals(candidate, ignoreCase = true)
-            }
-            val reply = if (found != null) {
-                deleteModule(found.id)
-                "🗑️ Модуль **«${found.title}»** успешно удалён."
+        val override = agentLlmOverride
+        val imageGenerator: (suspend (String) -> Result<ByteArray>)? = imageGeneratorOverride ?: run {
+            if (override == null && aiClient.supportsImageGeneration(profile.provider)) {
+                val gen: suspend (String) -> Result<ByteArray> = { prompt ->
+                    aiClient.generateImage(profile.provider, profile.apiKey.trim(), prompt)
+                }
+                gen
             } else {
-                "Не удалось найти модуль с названием «$candidate». Проверьте список модулей в Библиотеке."
-            }
-            _chatMessages.value = _chatMessages.value.filter { it.id != generatingMsg.id } + ChatMessage(
-                id = UUID.randomUUID().toString(),
-                text = reply,
-                isUser = false
-            )
-            return
-        }
-
-        // 2. Fast local handler: Explicit library modules listing query (no attachments)
-        val isModulesQuery = attachments.isEmpty() && (
-            lower.contains("какие модул") ||
-                lower.contains("какие у меня модул") ||
-                lower.contains("мои модул") ||
-                lower.contains("список модул") ||
-                lower.contains("созданные тобой") ||
-                lower.contains("ты создал") ||
-                lower.contains("создал ты") ||
-                (lower.contains("какие карточк") && (lower.contains("у меня") || lower.contains("есть") || lower.contains("создан") || lower.contains("тобой"))) ||
-                lower.contains("сколько модул") ||
-                lower.contains("what modules") ||
-                lower.contains("my modules")
-            )
-
-        if (isModulesQuery) {
-            val allModules = _modules.value
-            val createdByAiOrUser = allModules.filter { !it.id.startsWith("seed_") }
-            val builtInModules = allModules.filter { it.id.startsWith("seed_") }
-            val askingSpecificallyAiCreated = lower.contains("тобой") || lower.contains("ты создал") || lower.contains("создан")
-
-            val replyText = buildString {
-                if (createdByAiOrUser.isNotEmpty()) {
-                    append("### 📚 Мои и созданные с ИИ модули (${createdByAiOrUser.size})\n\n")
-                    createdByAiOrUser.forEachIndexed { idx, mod ->
-                        val mastered = mod.cards.count { it.status == CardMasteryStatus.MASTERED }
-                        append("${idx + 1}. **«${mod.title}»** — ${mod.cards.size} карточек (усвоено: $mastered)\n")
-                    }
-                } else {
-                    append("### 📚 Созданные с ИИ модули\n\n")
-                    append("У вас пока нет собственных или созданных в диалоге модулей.\n")
-                    append("Напишите тему, вставьте текст или прикрепите фото/файл — и я сразу сделаю карточки!")
-                }
-
-                if (!askingSpecificallyAiCreated && builtInModules.isNotEmpty()) {
-                    append("\n### 📦 Базовые модули в вашей библиотеке (${builtInModules.size})\n\n")
-                    builtInModules.forEachIndexed { idx, mod ->
-                        append("${idx + 1}. **«${mod.title}»** (${mod.category}) — ${mod.cards.size} карточек\n")
-                    }
-                }
-            }.trim()
-
-            _chatMessages.value = _chatMessages.value.filter { it.id != generatingMsg.id } + ChatMessage(
-                id = UUID.randomUUID().toString(),
-                text = replyText,
-                isUser = false
-            )
-            return
-        }
-
-        // 3. Fast local handler: Explicit inline pairs e.g. "Создай карточки: Фрукты (Apple - Яблоко, Banana - Банан)"
-        if (attachments.isEmpty() && !lower.endsWith("?") &&
-            (lower.startsWith("создай карточк") || lower.startsWith("создать карточк") ||
-                lower.startsWith("create cards") || lower.startsWith("добавь в модуль") || lower.startsWith("add to module"))
-        ) {
-            if (lower.startsWith("добавь в модуль") || lower.startsWith("add to module")) {
-                val afterMod = extractRemainderAfterKeyword(trimmed, "модуль", "module")
-                val modNameCandidate = afterMod.substringBefore(":").substringBefore("\n").trim().trim('"', '«', '»')
-                val found = _modules.value.find { it.title.contains(modNameCandidate, ignoreCase = true) }
-                val promptForCards = afterMod.substringAfter(":", "").trim()
-                val explicit = if (found != null && promptForCards.isNotBlank()) parseExplicitCardsFromText(promptForCards, found.id) else emptyList()
-                if (found != null && explicit.isNotEmpty()) {
-                    saveModule(found.copy(cards = found.cards + explicit))
-                    _chatMessages.value = _chatMessages.value.filter { it.id != generatingMsg.id } + ChatMessage(
-                        id = UUID.randomUUID().toString(),
-                        text = "✏️ В модуль **«${found.title}»** добавлено карточек (${explicit.size}):\n" +
-                            explicit.joinToString("\n") { "• **${it.term}** — ${it.definition}" },
-                        isUser = false,
-                        suggestedCards = explicit.map { it.term to it.definition },
-                        createdModuleId = found.id,
-                        createdModuleTitle = found.title
-                    )
-                    return
-                }
-            } else {
-                val (extractedTitle, topic) = extractTopicAndTitle(trimmed)
-                val newModuleId = "user_" + UUID.randomUUID().toString()
-                val hasInlineDelimiters = trimmed.contains("(") && trimmed.contains(")") && trimmed.length < 300
-                val explicit = if (hasInlineDelimiters) parseExplicitCardsFromText(topic, newModuleId) else emptyList()
-                if (explicit.isNotEmpty()) {
-                    val finalTitle = if (extractedTitle != "Новые карточки") extractedTitle else "Новый модуль"
-                    val newModule = StudyModule(
-                        id = newModuleId,
-                        title = finalTitle.replaceFirstChar { if (it.isLowerCase()) it.titlecase() else it.toString() },
-                        description = "Создано в диалоге с Репетитором",
-                        category = "Пользовательские",
-                        author = "Вы & Репетитор",
-                        isVerified = false,
-                        colorHex = 0xFF16A34A,
-                        cards = explicit
-                    )
-                    saveModule(newModule)
-                    _chatMessages.value = _chatMessages.value.filter { it.id != generatingMsg.id } + ChatMessage(
-                        id = UUID.randomUUID().toString(),
-                        text = "✅ **Создан новый модуль «${newModule.title}»** (${newModule.cards.size} карточек)!\n" +
-                            "Он уже сохранён в вашей библиотеке и доступен в разделе «Ваши карточки».",
-                        isUser = false,
-                        suggestedCards = explicit.map { it.term to it.definition },
-                        createdModuleId = newModule.id,
-                        createdModuleTitle = newModule.title
-                    )
-                    return
-                }
+                null
             }
         }
+        val imageBank = AgentImageBank(
+            saveBytes = { bytes -> imageStore.saveBytes(bytes) },
+            generator = imageGenerator,
+            userTexts = { _chatMessages.value.filter { it.isUser }.takeLast(6).map { it.text } }
+        )
+        val history = buildAgentHistory(imageBank)
 
-        // 4. Robolectric unit-test offline deterministic branch when no API key
-        if (profile.apiKey.isBlank() && isTestEnv) {
-            val isExplicitCreate = !lower.endsWith("?") &&
-                (lower.startsWith("создай карточк") || lower.startsWith("create cards"))
-            if (isExplicitCreate) {
-                val (extractedTitle, topic) = extractTopicAndTitle(trimmed)
-                val newModuleId = "user_" + UUID.randomUUID().toString()
-                val generatedCards = aiClient.generateFlashcards(
-                    provider = profile.provider,
-                    apiKey = profile.apiKey,
-                    model = profile.modelId,
-                    topic = topic.ifBlank { trimmed },
-                    moduleId = newModuleId,
-                    defaultCount = AiClient.DEFAULT_FLASHCARD_COUNT
+        // Откат доступен только для последнего запуска — иначе откат старых правок затёр бы новые.
+        undoJournals.clear()
+        _chatMessages.update { list -> list.map { if (it.canUndo) it.copy(canUndo = false) else it } }
+
+        addChatMessage(text, isUser = true, attachments = attachments)
+        _chatMessages.update { it + ChatMessage(id = runMsgId, text = "", isUser = false, isGenerating = true) }
+
+        if (override == null) {
+            if (profile.apiKey.isBlank()) {
+                finishRunMessage(
+                    runMsgId,
+                    "⚠️ **API-ключ не указан** для ${profile.provider.displayName}.\n\n" +
+                        "Чтобы общаться с живой нейросетью и работать с файлами/фото, откройте **Настройки** (значок шестерёнки вверху) → " +
+                        "выберите профиль → укажите ваш рабочий API-ключ."
                 )
-                val newModule = StudyModule(
-                    id = newModuleId,
-                    title = extractedTitle,
-                    description = "Создано по запросу в диалоге с Репетитором",
-                    category = "Пользовательские",
-                    author = "Вы & Репетитор",
-                    isVerified = false,
-                    colorHex = 0xFF16A34A,
-                    cards = generatedCards
-                )
-                saveModule(newModule)
-                _chatMessages.value = _chatMessages.value.filter { it.id != generatingMsg.id } + ChatMessage(
-                    id = UUID.randomUUID().toString(),
-                    text = "✅ **Создан новый модуль «${newModule.title}»** (${newModule.cards.size} карточек)!",
-                    isUser = false,
-                    suggestedCards = generatedCards.map { it.term to it.definition },
-                    createdModuleId = newModule.id,
-                    createdModuleTitle = newModule.title
+                return
+            }
+            val hasVisual = attachments.any {
+                it.type == ChatAttachmentType.IMAGE || it.pdfPageImagesBase64.isNotEmpty()
+            }
+            if (profile.provider == AiProvider.DEEPSEEK && hasVisual) {
+                finishRunMessage(
+                    runMsgId,
+                    "⚠️ **Модель ${profile.provider.displayName} не поддерживает анализ изображений и сканов PDF напрямую.**\n\n" +
+                        "Переключитесь в шапке чата (круг с номером профиля) на профиль **Google Gemini**, **OpenAI** или **Anthropic**, " +
+                        "либо прикрепите текстовый/DOCX/CSV-файл."
                 )
                 return
             }
         }
 
-        // 5. Unified Smart Conversational AI with Full Context, Attachments, and Action Execution
-        val customMods = _modules.value.filter { !it.id.startsWith("seed_") }
-        val seedMods = _modules.value.filter { it.id.startsWith("seed_") }
-        val latestCustomMod = customMods.firstOrNull()
+        val modelId = profile.modelId.ifBlank { profile.provider.defaultModel }
+        val llm: AgentLlm = override ?: HttpAgentLlm(profile.provider, profile.apiKey.trim(), modelId, aiClient)
+        val agent = TutorAgent(llm, AgentToolbox(RepoLibrary(), imageBank))
+        val journal = AgentJournal()
 
-        val systemInstructionWithContext = buildString {
-            append("Ты — умный, живой и понятный ИИ-репетитор в приложении QuizApp.\n")
-            append("Отвечай по делу, дружелюбно, на языке пользователя (обычно на русском). Форматируй текст аккуратным Markdown.\n")
-            append("НИКОГДА не выводи служебные теги вроде [Program finished] или сырой JSON в видимой части ответа.\n\n")
-            append("РАБОТА С КАРТОЧКАМИ И МОДУЛЯМИ (ОЧЕНЬ ВАЖНО):\n")
-            append("Ты умеешь реально создавать, дополнять, обновлять и удалять учебные модули в приложении! ")
-            append("Если пользователь просит создать карточки/модуль (из темы, из вставленного текста, из твоего предыдущего ответа, из прикреплённого фото или файла), ")
-            append("или подтверждает предложение («да», «создай», «делай»), или просит добавить/исправить/переделать карточки в существующем модуле — ")
-            append("НЕ ПЕРЕСПРАШИВАЙ «Создать карточки?» и НЕ пиши карточки просто текстом без сохранения! СРАЗУ выполни действие, добавив в самый конец ответа блок:\n")
-            append("<quizapp_action>\n")
-            append("{\"action\":\"create_module\",\"title\":\"Короткое название\",\"category\":\"Категория\",\"cards\":[{\"term\":\"Термин\",\"definition\":\"Чёткое определение\",\"example\":\"Необязательный пример\"}]}\n")
-            append("</quizapp_action>\n\n")
-            append("Доступные значения \"action\":\n")
-            append("- \"create_module\": поля title, category, cards ([{term, definition, example?}]).\n")
-            append("- \"add_cards\": поля module_id (если известен) или module_title, и cards.\n")
-            append("- \"replace_cards\": полностью обновляет/исправляет карточки в существующем модуле (поля module_id/module_title, cards).\n")
-            append("- \"delete_module\": поля module_id или module_title.\n\n")
-            append("Правила качества карточек:\n")
-            append("1. Каждый term должен быть кратким и осмысленным (1–5 слов, без обрывков предложений или случайных символов вроде ').Ш').\n")
-            append("2. Каждое definition должно быть ясным, точным и законченным (1–2 предложения).\n")
-            append("3. Если пользователь указал количество (например, 15 или 30) — создай ровно столько карточек. Иначе выбери оптимальное количество (обычно 6–14 карточек по ключевым понятиям материала).\n")
-            append("4. НЕ добавляй <quizapp_action>, если пользователь просто задал вопрос, попросил объяснить тему, проверить ответ или пообщаться.\n")
-            append("5. Если пользователь прикрепил фото или файл (PDF, DOCX, TXT, CSV, JSON) — опирайся строго на его реальное содержимое.\n\n")
-            append("Библиотека модулей пользователя:\n")
-            if (customMods.isNotEmpty()) {
-                append("- Мои/ИИ модули (${customMods.size}): ")
-                append(customMods.take(15).joinToString(", ") { "«${it.title}» [id=${it.id}, ${it.cards.size} карт.]" })
-                append("\n")
-                if (latestCustomMod != null && latestCustomMod.cards.isNotEmpty()) {
-                    append("- Последний модуль «${latestCustomMod.title}» содержит термины: ")
-                    append(latestCustomMod.cards.take(15).joinToString("; ") { "${it.term} — ${it.definition.take(50)}" })
-                    append("\n")
-                }
-            } else {
-                append("- Пользовательских модулей пока нет.\n")
-            }
-            if (seedMods.isNotEmpty()) {
-                append("- Базовые модули (${seedMods.size}): ")
-                append(seedMods.joinToString(", ") { "«${it.title}»" })
-                append("\n")
-            }
-        }
+        // Живой текст ответа (стриминг): копим порции и публикуем в UI не чаще раза в ~60 мс,
+        // чтобы чат не перерисовывался и не перепарсил Markdown на каждый токен.
+        val streamBuffer = StreamBuffer()
 
-        val effectivePrompt = if (trimmed.isNotBlank()) {
-            trimmed
-        } else if (attachments.isNotEmpty()) {
-            "Проанализируй прикреплённые материалы. Кратко объясни, что в них, и предложи помощь (например, создать учебные карточки или разобрать тему)."
-        } else {
-            "Привет!"
-        }
-
-        val rawResponse = aiClient.generateChatResponse(
-            provider = profile.provider,
-            apiKey = profile.apiKey,
-            model = profile.modelId,
-            prompt = effectivePrompt,
-            attachments = attachments,
-            history = previousHistory,
-            systemInstruction = systemInstructionWithContext
-        )
-
-        val processed = processAiActionResponse(rawResponse, userIntentText = trimmed)
-
-        _chatMessages.value = _chatMessages.value.filter { it.id != generatingMsg.id } + ChatMessage(
-            id = UUID.randomUUID().toString(),
-            text = processed.visibleText,
-            isUser = false,
-            suggestedCards = processed.suggestedCards,
-            createdModuleId = processed.createdModuleId,
-            createdModuleTitle = processed.createdModuleTitle
-        )
-    }
-
-    internal data class ProcessedAiReply(
-        val visibleText: String,
-        val suggestedCards: List<Pair<String, String>> = emptyList(),
-        val createdModuleId: String? = null,
-        val createdModuleTitle: String? = null
-    )
-
-    internal fun processAiActionResponse(rawResponse: String, userIntentText: String): ProcessedAiReply {
-        if (rawResponse.startsWith("⚠️")) {
-            return ProcessedAiReply(visibleText = rawResponse)
-        }
-
-        val cleanedRaw = rawResponse.replace("[Program finished]", "").trim()
-        val actionRegex = Regex("<quizapp_action>\\s*([\\s\\S]*?)\\s*</quizapp_action>", RegexOption.IGNORE_CASE)
-        val match = actionRegex.find(cleanedRaw)
-
-        if (match != null) {
-            val actionJsonRaw = match.groupValues[1]
-                .replace(Regex("^```json\\s*", RegexOption.IGNORE_CASE), "")
-                .replace(Regex("^```\\s*"), "")
-                .replace(Regex("\\s*```$"), "")
-                .trim()
-            val visibleBeforeStrip = actionRegex.replace(cleanedRaw, "").trim()
-
-            try {
-                val obj = JSONObject(actionJsonRaw)
-                val actionType = obj.optString("action").lowercase().trim()
-                val modIdParam = obj.optString("module_id").trim()
-                val modTitleParam = obj.optString("module_title").ifBlank { obj.optString("title") }.trim()
-
-                fun parseActionCards(targetModuleId: String): List<Flashcard> {
-                    val arr = obj.optJSONArray("cards") ?: return emptyList()
-                    val result = mutableListOf<Flashcard>()
-                    for (i in 0 until arr.length()) {
-                        val c = arr.optJSONObject(i) ?: continue
-                        val term = c.optString("term").ifBlank { c.optString("front") }.trim()
-                        val def = c.optString("definition").ifBlank { c.optString("back") }.trim()
-                        val ex = c.optString("example").ifBlank { c.optString("exampleSentence") }.ifBlank { null }
-                        if (term.isNotBlank() && def.isNotBlank()) {
-                            result.add(
-                                Flashcard(
-                                    id = UUID.randomUUID().toString(),
-                                    moduleId = targetModuleId,
-                                    term = term,
-                                    definition = def,
-                                    exampleSentence = ex
-                                )
-                            )
-                        }
-                    }
-                    return result
-                }
-
-                when (actionType) {
-                    "create_module" -> {
-                        val newModId = "user_" + UUID.randomUUID().toString()
-                        val cards = parseActionCards(newModId)
-                        if (cards.isNotEmpty()) {
-                            val title = obj.optString("title").trim().ifBlank { "Новый модуль" }
-                            val category = obj.optString("category").trim().ifBlank { "Пользовательские" }
-                            val newModule = StudyModule(
-                                id = newModId,
-                                title = title,
-                                description = "Создано в диалоге с Репетитором",
-                                category = category,
-                                author = "Вы & Репетитор",
-                                isVerified = false,
-                                colorHex = 0xFF16A34A,
-                                cards = cards
-                            )
-                            saveModule(newModule)
-                            val finalMsg = visibleBeforeStrip.ifBlank {
-                                "✅ Создан новый модуль **«${newModule.title}»** (${cards.size} карточек)!"
-                            }
-                            return ProcessedAiReply(
-                                visibleText = finalMsg,
-                                suggestedCards = cards.map { it.term to it.definition },
-                                createdModuleId = newModule.id,
-                                createdModuleTitle = newModule.title
-                            )
-                        }
-                    }
-
-                    "add_cards" -> {
-                        val targetMod = findModuleForAction(modIdParam, modTitleParam)
-                        if (targetMod != null) {
-                            val newCards = parseActionCards(targetMod.id)
-                            if (newCards.isNotEmpty()) {
-                                val existingTerms = targetMod.cards.map { it.term.lowercase() }.toSet()
-                                val deduped = newCards.filter { it.term.lowercase() !in existingTerms }.ifEmpty { newCards }
-                                val updatedMod = targetMod.copy(cards = targetMod.cards + deduped)
-                                saveModule(updatedMod)
-                                val finalMsg = visibleBeforeStrip.ifBlank {
-                                    "✏️ В модуль **«${updatedMod.title}»** добавлено ${deduped.size} карточек."
-                                }
-                                return ProcessedAiReply(
-                                    visibleText = finalMsg,
-                                    suggestedCards = deduped.map { it.term to it.definition },
-                                    createdModuleId = updatedMod.id,
-                                    createdModuleTitle = updatedMod.title
-                                )
-                            }
-                        } else {
-                            // Fallback: create a new module if target not found
-                            val newModId = "user_" + UUID.randomUUID().toString()
-                            val newCards = parseActionCards(newModId)
-                            if (newCards.isNotEmpty()) {
-                                val title = modTitleParam.ifBlank { "Новый модуль" }
-                                val newModule = StudyModule(
-                                    id = newModId,
-                                    title = title,
-                                    description = "Создано в диалоге с Репетитором",
-                                    category = "Пользовательские",
-                                    author = "Вы & Репетитор",
-                                    isVerified = false,
-                                    colorHex = 0xFF16A34A,
-                                    cards = newCards
-                                )
-                                saveModule(newModule)
-                                val finalMsg = visibleBeforeStrip.ifBlank {
-                                    "✅ Создан новый модуль **«${newModule.title}»** (${newCards.size} карточек)!"
-                                }
-                                return ProcessedAiReply(
-                                    visibleText = finalMsg,
-                                    suggestedCards = newCards.map { it.term to it.definition },
-                                    createdModuleId = newModule.id,
-                                    createdModuleTitle = newModule.title
-                                )
-                            }
-                        }
-                    }
-
-                    "replace_cards" -> {
-                        val targetMod = findModuleForAction(modIdParam, modTitleParam)
-                        if (targetMod != null) {
-                            val newCards = parseActionCards(targetMod.id)
-                            if (newCards.isNotEmpty()) {
-                                val updatedMod = targetMod.copy(cards = newCards)
-                                saveModule(updatedMod)
-                                val finalMsg = visibleBeforeStrip.ifBlank {
-                                    "🔄 Модуль **«${updatedMod.title}»** обновлён (${newCards.size} карточек)."
-                                }
-                                return ProcessedAiReply(
-                                    visibleText = finalMsg,
-                                    suggestedCards = newCards.map { it.term to it.definition },
-                                    createdModuleId = updatedMod.id,
-                                    createdModuleTitle = updatedMod.title
-                                )
-                            }
-                        }
-                    }
-
-                    "delete_module" -> {
-                        val targetMod = findModuleForAction(modIdParam, modTitleParam)
-                        if (targetMod != null) {
-                            deleteModule(targetMod.id)
-                            val finalMsg = visibleBeforeStrip.ifBlank {
-                                "🗑️ Модуль **«${targetMod.title}»** удалён."
-                            }
-                            return ProcessedAiReply(visibleText = finalMsg)
-                        }
-                    }
-                }
-            } catch (_: Exception) {
-                // Fall through to clean text if action JSON was malformed
+        val listener = object : AgentListener {
+            override fun onTextDelta(delta: String) {
+                val snapshot = streamBuffer.append(delta) ?: return
+                updateChatMessage(runMsgId) { it.copy(text = snapshot) }
             }
 
-            return ProcessedAiReply(visibleText = visibleBeforeStrip.ifBlank { cleanedRaw })
+            override fun onNote(text: String) {
+                // Ход закончился вызовами инструментов: набранный «вживую» текст переезжает в ленту действий.
+                streamBuffer.clear()
+                val note = AgentStep(
+                    id = "note_" + UUID.randomUUID().toString(),
+                    tool = "note",
+                    title = text.take(400),
+                    status = AgentStepStatus.DONE
+                )
+                updateChatMessage(runMsgId) { it.copy(text = "", steps = it.steps + note) }
+            }
+
+            override fun onRetry(attempt: Int) {
+                // Повтор после сбоя: начатый ответ отбрасываем, он придёт заново.
+                if (attempt >= 2) streamBuffer.clear()
+                updateChatMessage(runMsgId) {
+                    it.copy(retryAttempt = attempt, text = if (attempt >= 2) "" else it.text)
+                }
+            }
+
+            override fun onStepStart(step: AgentStep) {
+                updateChatMessage(runMsgId) { it.copy(steps = it.steps + step) }
+            }
+
+            override fun onStepUpdate(stepId: String, status: AgentStepStatus, detail: String?) {
+                updateChatMessage(runMsgId) { m ->
+                    m.copy(steps = m.steps.map { s -> if (s.id == stepId) s.copy(status = status, detail = detail) else s })
+                }
+            }
+
+            override suspend fun confirm(stepId: String, request: AgentApprovalRequest): Boolean {
+                val approvalId = "approval_" + UUID.randomUUID().toString()
+                val deferred = CompletableDeferred<Boolean>()
+                pendingApprovals[approvalId] = deferred
+                updateChatMessage(runMsgId) {
+                    it.copy(approval = AgentApproval(approvalId, request.title, request.details))
+                }
+                try {
+                    return deferred.await()
+                } finally {
+                    pendingApprovals.remove(approvalId)
+                    updateChatMessage(runMsgId) { it.copy(approval = null) }
+                }
+            }
         }
 
-        // Secondary fallback: if user clearly asked to list/suggest vocabulary or cards without an action tag,
-        // offer clean parsed pairs ONLY if there are >= 2 clean pairs
-        val lowerIntent = userIntentText.lowercase()
-        val wantsCardsOrWords = lowerIntent.contains("карточ") ||
-            lowerIntent.contains("подбери слова") ||
-            lowerIntent.contains("список слов") ||
-            lowerIntent.contains("выпиши слова") ||
-            lowerIntent.contains("слова по теме")
-        val suggestedPairs = if (wantsCardsOrWords) {
-            val parsed = aiClient.parseFlashcardsFromJsonOrText(cleanedRaw, "temp")
-            if (parsed.size >= 2) {
-                parsed.take(30).map { it.term to it.definition }
-            } else emptyList()
-        } else {
-            emptyList()
-        }
-
-        return ProcessedAiReply(
-            visibleText = cleanedRaw,
-            suggestedCards = suggestedPairs
+        val systemPrompt = AgentPrompt.build(
+            _activeLanguage.value,
+            _modules.value,
+            getOrderedLibraryFolders(),
+            canGenerateImages = imageBank.canGenerate
         )
-    }
+        val effectiveText = when {
+            text.isNotBlank() -> text
+            attachments.isNotEmpty() ->
+                "Проанализируй прикреплённые материалы. Кратко скажи, что в них, и предложи, что можно сделать (например, создать карточки)."
+            else -> "Привет!"
+        }
+        registerImages(imageBank, attachments)
 
-    private fun findModuleForAction(moduleId: String, moduleTitle: String): StudyModule? {
-        if (moduleId.isNotBlank()) {
-            _modules.value.find { it.id == moduleId }?.let { return it }
+        try {
+            val result = agent.run(
+                systemPrompt = systemPrompt,
+                history = history,
+                userMessage = AgentMessage.user(withImageRefs(effectiveText, imageBank, attachments), attachments),
+                listener = listener,
+                journal = journal
+            )
+            var finalText = result.finalText.ifBlank { fallbackSummary(runMsgId) }
+            if (result.hitStepLimit) {
+                finalText += "\n\n_Достигнут лимит шагов — задача могла быть выполнена не полностью. Напишите «продолжай», чтобы довести её до конца._"
+            }
+            finishRunMessage(runMsgId, finalText, journal)
+        } catch (e: CancellationException) {
+            // Уже показанную часть ответа не выбрасываем — пользователь успел её прочитать.
+            val partial = streamBuffer.snapshot().trim()
+            finishRunMessage(
+                runMsgId,
+                if (partial.isBlank()) "⏹ Остановлено." else "$partial\n\n⏹ Остановлено.",
+                journal
+            )
+            throw e
+        } catch (e: AgentLlmException) {
+            finishRunMessage(
+                runMsgId,
+                "⚠️ **Ошибка подключения к ИИ (${profile.provider.displayName})**\n\n${e.userMessage}\n\n" +
+                    "• Модель: `$modelId`\n" +
+                    (if (e.httpCode != null) "• Код ответа: `HTTP ${e.httpCode}`\n" else "") +
+                    (if (e.attempts > 1) "• Попыток: ${e.attempts} (сервер ИИ так и не ответил)\n" else "") +
+                    "\n" + AiRetryPolicy.failureHint(e.httpCode, profile.provider.displayName, forAgent = true),
+                journal
+            )
+        } catch (e: Exception) {
+            finishRunMessage(
+                runMsgId,
+                "⚠️ **Ошибка агента**\n\n${e.localizedMessage ?: e.javaClass.simpleName}",
+                journal
+            )
         }
-        if (moduleTitle.isNotBlank()) {
-            _modules.value.find { it.title.equals(moduleTitle, ignoreCase = true) }?.let { return it }
-            _modules.value.find { !it.id.startsWith("seed_") && it.title.contains(moduleTitle, ignoreCase = true) }?.let { return it }
-            _modules.value.find { it.title.contains(moduleTitle, ignoreCase = true) }?.let { return it }
-        }
-        return _modules.value.firstOrNull { !it.id.startsWith("seed_") }
     }
 
     suspend fun generateFlashcardsForTopic(
@@ -1153,7 +1305,6 @@ class QuizRepository(private val context: Context) {
                         extractedCards.addAll(fromCsvOrText)
                         continue
                     }
-                    // Extract meaningful sentences/paragraphs from plain prose document
                     val paragraphs = docText.lines()
                         .map { it.trim() }
                         .filter { it.length >= 12 && !it.startsWith("[PDF-") }
@@ -1237,9 +1388,11 @@ class QuizRepository(private val context: Context) {
 
     fun saveModule(module: StudyModule) {
         val cleanCategory = module.category.trim().ifBlank { "Общее" }
-        val normalizedModule = module.copy(category = cleanCategory)
         val current = _modules.value.toMutableList()
-        val index = current.indexOfFirst { it.id == normalizedModule.id }
+        val index = current.indexOfFirst { it.id == module.id }
+        val normalizedModule = module
+            .copy(category = cleanCategory)
+            .withModifiedStamp(current.getOrNull(index), System.currentTimeMillis())
         if (index >= 0) {
             current[index] = normalizedModule
         } else {
@@ -1260,19 +1413,24 @@ class QuizRepository(private val context: Context) {
         moduleId: String,
         term: String,
         definition: String,
-        exampleSentence: String? = null
+        exampleSentence: String? = null,
+        image: CardImageUpdate? = null
     ) {
         val cleanTerm = term.trim()
         val cleanDef = definition.trim()
-        if (cleanTerm.isBlank() || cleanDef.isBlank()) return
         val mod = _modules.value.find { it.id == moduleId } ?: return
+        val imagePath = image?.path?.takeIf { CardImageStore.isValidPath(it) }
         val newCard = Flashcard(
             id = UUID.randomUUID().toString(),
             moduleId = moduleId,
             term = cleanTerm,
             definition = cleanDef,
-            exampleSentence = exampleSentence?.trim()?.ifBlank { null }
+            exampleSentence = exampleSentence?.trim()?.ifBlank { null },
+            imagePath = imagePath,
+            imageOnBack = imagePath != null && image?.onBack == true
         )
+        // Текст можно не вписывать только на той стороне, где стоит картинка.
+        if (!newCard.isFilled) return
         saveModule(mod.copy(cards = mod.cards + newCard))
     }
 
@@ -1281,21 +1439,32 @@ class QuizRepository(private val context: Context) {
         cardId: String,
         term: String,
         definition: String,
-        exampleSentence: String? = null
+        exampleSentence: String? = null,
+        /** null — картинку не менять; иначе установить (path == null — убрать картинку). */
+        image: CardImageUpdate? = null
     ) {
         val cleanTerm = term.trim()
         val cleanDef = definition.trim()
-        if (cleanTerm.isBlank() || cleanDef.isBlank()) return
         val mod = _modules.value.find { it.id == moduleId } ?: return
+        var rejected = false
         val updatedCards = mod.cards.map { c ->
             if (c.id == cardId) {
-                c.copy(
+                val withText = c.copy(
                     term = cleanTerm,
                     definition = cleanDef,
                     exampleSentence = exampleSentence?.trim()?.ifBlank { null }
                 )
+                val result = if (image == null) {
+                    withText
+                } else {
+                    val path = image.path?.takeIf { CardImageStore.isValidPath(it) }
+                    withText.copy(imagePath = path, imageOnBack = path != null && image.onBack)
+                }
+                // Текст можно не вписывать только на той стороне, где стоит картинка.
+                if (result.isFilled) result else { rejected = true; c }
             } else c
         }
+        if (rejected) return
         saveModule(mod.copy(cards = updatedCards))
     }
 
@@ -1337,34 +1506,68 @@ class QuizRepository(private val context: Context) {
         isKnown: Boolean,
         grade: com.example.quizapp.data.model.AnkiGrade = if (isKnown) com.example.quizapp.data.model.AnkiGrade.GOOD else com.example.quizapp.data.model.AnkiGrade.AGAIN
     ) {
+        updateCardReview(moduleId, cardId, grade)
+    }
+
+    /**
+     * Применяет оценку [grade] к конкретной карточке по алгоритму SM-2: пересчитывает Ease Factor,
+     * интервал, повторения, lapses и дату следующего повторения, сразу сохраняет прогресс.
+     *
+     * [baseline] — состояние карточки ДО первого ответа на этот вопрос. Если оно передано, оценка
+     * считается от него, а не от текущего состояния: так пользователь может уточнить оценку после
+     * ответа (Трудно/Хорошо/Легко) или исправить «ошибку» на «верно», и расписание не накопит
+     * лишних шагов. Такая переоценка не увеличивает счётчик «изучено сегодня».
+     *
+     * Меняются только поля прогресса; текст, картинка и пр. остаются как есть.
+     * @return true, если карточка найдена и обновлена.
+     */
+    fun updateCardReview(
+        moduleId: String,
+        cardId: String,
+        grade: AnkiGrade,
+        baseline: Flashcard? = null,
+        nowMs: Long = System.currentTimeMillis()
+    ): Boolean {
         val current = _modules.value.toMutableList()
         val mIdx = current.indexOfFirst { it.id == moduleId }
-        if (mIdx >= 0) {
-            val mod = current[mIdx]
-            val now = System.currentTimeMillis()
-            val updatedCards = mod.cards.map { card ->
-                if (card.id == cardId) {
-                    com.example.quizapp.data.algorithm.SpacedRepetitionEngine.applyAnkiReview(card, grade, now)
-                } else {
-                    card
-                }
+        if (mIdx < 0) return false
+        val mod = current[mIdx]
+        if (mod.cards.none { it.id == cardId }) return false
+        val updatedCards = mod.cards.map { card ->
+            if (card.id == cardId) {
+                val reviewed = SpacedRepetitionEngine.applyAnkiReview(baseline ?: card, grade, nowMs)
+                card.copy(
+                    masteryScore = reviewed.masteryScore,
+                    isMastered = reviewed.isMastered,
+                    needsReview = reviewed.needsReview,
+                    reviewCount = reviewed.reviewCount,
+                    lastStudiedTimestamp = reviewed.lastStudiedTimestamp,
+                    easeFactor = reviewed.easeFactor,
+                    intervalDays = reviewed.intervalDays,
+                    repetitions = reviewed.repetitions,
+                    lapses = reviewed.lapses,
+                    nextReviewTimestamp = reviewed.nextReviewTimestamp
+                )
+            } else {
+                card
             }
-            current[mIdx] = mod.copy(cards = updatedCards)
-            _modules.value = current
-            persistCardProgress(current)
-            persistCustomModules(current.filter { !it.id.startsWith("seed_") })
-            persistModifiedSeedModules(current.filter { it.id.startsWith("seed_") })
-
-            // Recalculate total mastered cards across all modules and increment todayStudied
-            val totalMasteredAcrossAll = current.sumOf { m -> m.cards.count { it.status == com.example.quizapp.data.model.CardMasteryStatus.MASTERED } }
-            val currentStats = _userStats.value
-            val updatedStats = currentStats.copy(
-                todayStudied = currentStats.todayStudied + 1,
-                totalCardsLearned = totalMasteredAcrossAll
-            )
-            _userStats.value = updatedStats
-            persistUserStats(updatedStats)
         }
+        current[mIdx] = mod.copy(cards = updatedCards)
+        _modules.value = current
+        persistCardProgress(current)
+        persistCustomModules(current.filter { !it.id.startsWith("seed_") })
+        persistModifiedSeedModules(current.filter { it.id.startsWith("seed_") })
+
+        // Recalculate total mastered cards across all modules and increment todayStudied
+        val totalMasteredAcrossAll = current.sumOf { m -> m.cards.count { it.status == CardMasteryStatus.MASTERED } }
+        val currentStats = _userStats.value
+        val updatedStats = currentStats.copy(
+            todayStudied = if (baseline == null) currentStats.todayStudied + 1 else currentStats.todayStudied,
+            totalCardsLearned = totalMasteredAcrossAll
+        )
+        _userStats.value = updatedStats
+        persistUserStats(updatedStats)
+        return true
     }
 
     fun toggleCardStarred(moduleId: String, cardId: String) {
@@ -1396,11 +1599,105 @@ class QuizRepository(private val context: Context) {
         val overrides = loadCategoryOverrides().toMutableMap()
         overrides.remove(moduleId)
         persistCategoryOverrides(overrides)
+        persistLastOpenedMap(loadLastOpenedMap().filterKeys { it != moduleId })
         prefs.edit().putString("deleted_module_ids", existingDeleted.joinToString(",")).apply()
         persistCardProgress(current)
         persistCustomModules(current.filter { !it.id.startsWith("seed_") })
         persistModifiedSeedModules(current.filter { it.id.startsWith("seed_") })
         persistModuleOrderIds(current)
+    }
+
+    /**
+     * Обновляет [StudyModule.lastModifiedTimestamp], только если содержимое модуля действительно
+     * отличается от прежнего (или модуль новый). Холостое сохранение дату не трогает.
+     */
+    private fun StudyModule.withModifiedStamp(previous: StudyModule?, now: Long): StudyModule {
+        if (previous == null) return copy(lastModifiedTimestamp = now)
+        val changed = previous.title != title ||
+            previous.description != description ||
+            previous.cards != cards
+        return copy(lastModifiedTimestamp = if (changed) now else previous.lastModifiedTimestamp)
+    }
+
+    private fun loadCreatedMap(): Map<String, Long> {
+        val json = prefs.getString("module_created_json", null) ?: return emptyMap()
+        val result = mutableMapOf<String, Long>()
+        try {
+            val obj = JSONObject(json)
+            obj.keys().forEach { key ->
+                val ts = obj.optLong(key, 0L)
+                if (ts > 0L) result[key] = ts
+            }
+        } catch (_: Exception) {}
+        return result
+    }
+
+    private fun persistCreatedMap(map: Map<String, Long>) {
+        val obj = JSONObject()
+        map.forEach { (id, ts) -> obj.put(id, ts) }
+        prefs.edit().putString("module_created_json", obj.toString()).apply()
+    }
+
+    /**
+     * Встроенные (seed) модули пересоздаются при каждом запуске с «текущим» временем, из-за чего
+     * сортировка по дате была бы бессмысленной. Фиксируем для них дату первого запуска и храним её.
+     */
+    private fun stabilizeSeedTimestamps(
+        list: List<StudyModule>,
+        modifiedSeedIds: Set<String>
+    ): List<StudyModule> {
+        val createdMap = loadCreatedMap().toMutableMap()
+        var changed = false
+        val base = System.currentTimeMillis()
+        var newSeedIndex = 0L
+        val result = list.map { mod ->
+            if (!mod.id.startsWith("seed_")) return@map mod
+            val created = createdMap[mod.id] ?: (base + newSeedIndex++).also {
+                createdMap[mod.id] = it
+                changed = true
+            }
+            val modified = if (mod.id in modifiedSeedIds) {
+                maxOf(mod.lastModifiedTimestamp, created)
+            } else {
+                created
+            }
+            mod.copy(createdTimestamp = created, lastModifiedTimestamp = modified)
+        }
+        if (changed) persistCreatedMap(createdMap)
+        return result
+    }
+
+    private fun loadLastOpenedMap(): Map<String, Long> {
+        val json = prefs.getString("module_last_opened_json", null) ?: return emptyMap()
+        val result = mutableMapOf<String, Long>()
+        try {
+            val obj = JSONObject(json)
+            obj.keys().forEach { key ->
+                val ts = obj.optLong(key, 0L)
+                if (ts > 0L) result[key] = ts
+            }
+        } catch (_: Exception) {}
+        return result
+    }
+
+    private fun persistLastOpenedMap(map: Map<String, Long>) {
+        val obj = JSONObject()
+        map.forEach { (id, ts) -> obj.put(id, ts) }
+        prefs.edit().putString("module_last_opened_json", obj.toString()).apply()
+    }
+
+    /**
+     * Фиксирует, что пользователь открыл модуль. Порядок модулей в библиотеке не меняется —
+     * обновляется только отметка времени, по которой считается раздел «Недавние».
+     */
+    fun markModuleOpened(moduleId: String) {
+        val now = System.currentTimeMillis()
+        val current = _modules.value
+        if (current.none { it.id == moduleId }) return
+        _modules.value = current.map { if (it.id == moduleId) it.copy(lastOpenedTimestamp = now) else it }
+        val map = loadLastOpenedMap().toMutableMap()
+        map[moduleId] = now
+        persistLastOpenedMap(map)
     }
 
     private fun loadCategoryOverrides(): Map<String, String> {
@@ -1563,9 +1860,16 @@ class QuizRepository(private val context: Context) {
         syncFolderOrderWithModules(updated, _customFolders.value)
     }
 
-    // --- Export & Import Functions ---
-
-    fun exportModuleToJson(module: StudyModule): String {
+    /**
+     * JSON модуля. Карточки остаются читаемыми: у карточки с картинкой есть только короткий `imageKey`,
+     * а сами картинки (JPEG/PNG в base64) лежат отдельным разделом `images` в самом конце файла.
+     */
+    /**
+     * @param includeImages false — карточки экспортируются без картинок (нет блока `images` и ссылок `imageKey`):
+     * так делается текст для предпросмотра и копирования. Модуль с картинками отдаётся только файлом (includeImages = true).
+     */
+    fun exportModuleToJson(module: StudyModule, includeImages: Boolean = true): String {
+        val usedImages = LinkedHashMap<String, ByteArray>()
         val root = JSONObject().apply {
             put("id", module.id)
             put("title", module.title)
@@ -1582,9 +1886,26 @@ class QuizRepository(private val context: Context) {
                     put("diagramType", c.diagramType ?: "")
                     put("exampleSentence", c.exampleSentence ?: "")
                     put("isMastered", c.isMastered)
+                    val imgPath = c.imagePath
+                    if (includeImages && imgPath != null && CardImageStore.isValidPath(imgPath)) {
+                        val bytes = imageStore.readBytes(imgPath)
+                        if (bytes != null) {
+                            val key = imgPath.substringAfterLast('/')
+                            usedImages[key] = bytes
+                            put("imageKey", key)
+                            put("imageOnBack", c.imageOnBack)
+                        }
+                    }
                 })
             }
             put("cards", cardsArray)
+        }
+        if (usedImages.isNotEmpty()) {
+            val images = JSONObject()
+            for ((key, bytes) in usedImages) {
+                images.put(key, Base64.encodeToString(bytes, Base64.NO_WRAP))
+            }
+            root.put("images", images)
         }
         return root.toString(2)
     }
@@ -1595,6 +1916,8 @@ class QuizRepository(private val context: Context) {
         module.cards.forEach { card ->
             val termClean = card.term.replace("\t", " ").replace("\n", " ")
             val defClean = card.definition.replace("\t", " ").replace("\n", " ")
+            // Сторона, заменённая картинкой, в текст не попадает (картинки в CSV/текст не выгружаются).
+            if (termClean.isBlank() || defClean.isBlank()) return@forEach
             sb.append("$termClean\t$defClean\n")
         }
         return sb.toString()
@@ -1604,9 +1927,25 @@ class QuizRepository(private val context: Context) {
         val obj = JSONObject(jsonStr)
         val modId = "import_" + UUID.randomUUID().toString()
         val cardsArr = obj.optJSONArray("cards") ?: JSONArray()
+        val imagesObj = obj.optJSONObject("images")
+        // Одна картинка на несколько карточек сохраняется один раз.
+        val restoredByKey = HashMap<String, String>()
         val cards = mutableListOf<Flashcard>()
         for (i in 0 until cardsArr.length()) {
             val cObj = cardsArr.getJSONObject(i)
+            val key = cObj.optString("imageKey")
+            var imagePath: String? = restoredByKey[key]
+            if (imagePath == null && key.isNotBlank() && imagesObj != null) {
+                val encoded = imagesObj.optString(key)
+                if (encoded.isNotBlank()) {
+                    imagePath = try {
+                        imageStore.saveRaw(Base64.decode(encoded, Base64.DEFAULT))
+                    } catch (_: IllegalArgumentException) {
+                        null
+                    }
+                    if (imagePath != null) restoredByKey[key] = imagePath
+                }
+            }
             cards.add(
                 Flashcard(
                     id = UUID.randomUUID().toString(),
@@ -1614,7 +1953,9 @@ class QuizRepository(private val context: Context) {
                     term = cObj.optString("term").trim(),
                     definition = cObj.optString("definition").trim(),
                     diagramType = cObj.optString("diagramType").ifBlank { null },
-                    exampleSentence = cObj.optString("exampleSentence").ifBlank { null }
+                    exampleSentence = cObj.optString("exampleSentence").ifBlank { null },
+                    imagePath = imagePath,
+                    imageOnBack = imagePath != null && cObj.optBoolean("imageOnBack", false)
                 )
             )
         }
@@ -1622,10 +1963,10 @@ class QuizRepository(private val context: Context) {
             id = modId,
             title = obj.optString("title", "Импортированный модуль"),
             description = obj.optString("description", "Импортировано из файла JSON"),
-            category = obj.optString("category", "Импорт"),
-            author = "QuizApp Import",
+            category = obj.optString("category").trim().ifBlank { "Импорт" },
+            author = obj.optString("author").trim().ifBlank { "QuizApp Import" },
             isVerified = false,
-            colorHex = 0xFF16A34A,
+            colorHex = obj.optLong("colorHex", 0xFF16A34A),
             cards = cards,
             createdTimestamp = System.currentTimeMillis()
         )
@@ -1697,7 +2038,44 @@ class QuizRepository(private val context: Context) {
      * - Custom library folders, folder ordering (folderOrder), module ordering (moduleOrderIds), and module-to-folder assignments (categoryOverrides)
      * - Study statistics and app preferences
      */
-    fun exportFullDatabaseToJson(): String {
+    fun exportFullDatabaseToJson(includeImages: Boolean = true): String {
+        val root = buildFullDatabaseRoot()
+        if (includeImages) {
+            val images = JSONObject()
+            for (path in referencedImagePaths()) {
+                val bytes = imageStore.readBytes(path) ?: continue
+                images.put(path, Base64.encodeToString(bytes, Base64.NO_WRAP))
+            }
+            root.put("cardImages", images)
+        }
+        return root.toString(2)
+    }
+
+    /**
+     * Пишет полную резервную копию (с картинками карточек) прямо в поток: картинки кодируются по одной,
+     * поэтому память не раздувается, даже если их много. Поток не закрывается — это делает вызывающий.
+     */
+    fun writeFullDatabaseBackup(out: OutputStream) {
+        val base = buildFullDatabaseRoot().toString(2).trimEnd().removeSuffix("}").trimEnd()
+        val writer = out.bufferedWriter(Charsets.UTF_8)
+        writer.write(base)
+        writer.write(",\n  \"cardImages\": {")
+        var first = true
+        for (path in referencedImagePaths()) {
+            val bytes = imageStore.readBytes(path) ?: continue
+            if (!first) writer.write(",")
+            first = false
+            writer.write("\n    \"")
+            writer.write(path)
+            writer.write("\": \"")
+            writer.write(Base64.encodeToString(bytes, Base64.NO_WRAP))
+            writer.write("\"")
+        }
+        writer.write("\n  }\n}\n")
+        writer.flush()
+    }
+
+    private fun buildFullDatabaseRoot(): JSONObject {
         val currentModules = _modules.value
         val customMods = currentModules.filter { !it.id.startsWith("seed_") }
         val modifiedSeeds = getModifiedSeedModules(currentModules.filter { it.id.startsWith("seed_") })
@@ -1753,7 +2131,7 @@ class QuizRepository(private val context: Context) {
             put("modifiedSeedModules", JSONArray(serializeModulesToJsonString(modifiedSeeds)))
             put("cardProgress", progressJson)
         }
-        return root.toString(2)
+        return root
     }
 
     /**
@@ -1785,6 +2163,21 @@ class QuizRepository(private val context: Context) {
                     ?: importModuleFromJson(cleanJson)
                 saveModule(singleParsed)
                 return Result.success(buildCurrentDatabaseSummary())
+            }
+
+            // Картинки карточек из резервной копии кладём в папку card_images под теми же именами,
+            // чтобы пути в карточках остались верными.
+            root.optJSONObject("cardImages")?.let { images ->
+                val keys = images.keys()
+                while (keys.hasNext()) {
+                    val path = keys.next()
+                    val encoded = images.optString(path)
+                    if (encoded.isBlank()) continue
+                    try {
+                        imageStore.restore(path, Base64.decode(encoded, Base64.DEFAULT))
+                    } catch (_: IllegalArgumentException) {
+                    }
+                }
             }
 
             val incomingCustomMods = root.optJSONArray("customModules")?.let {
@@ -1877,6 +2270,8 @@ class QuizRepository(private val context: Context) {
                     definition = incoming.definition.ifBlank { existing.definition },
                     exampleSentence = incoming.exampleSentence ?: existing.exampleSentence,
                     diagramType = incoming.diagramType ?: existing.diagramType,
+                    imagePath = incoming.imagePath ?: existing.imagePath,
+                    imageOnBack = if (incoming.imagePath != null) incoming.imageOnBack else existing.imageOnBack,
                     masteryScore = mergedScore,
                     isMastered = mergedMastered,
                     needsReview = mergedNeedsReview,
@@ -1887,14 +2282,23 @@ class QuizRepository(private val context: Context) {
                     intervalDays = if (useIncomingProgress) incoming.intervalDays else maxOf(existing.intervalDays, incoming.intervalDays),
                     repetitions = if (useIncomingProgress) incoming.repetitions else maxOf(existing.repetitions, incoming.repetitions),
                     lapses = maxOf(existing.lapses, incoming.lapses),
-                    nextReviewTimestamp = maxOf(existing.nextReviewTimestamp, incoming.nextReviewTimestamp)
+                    // Расписание идёт вместе с тем прогрессом, который признан более свежим: иначе после
+                    // AGAIN в копии осталась бы далёкая дата от старого интервала. Нулевое расписание
+                    // («не было») никогда не затирает существующее при слиянии «в безопасном режиме».
+                    nextReviewTimestamp = if (useIncomingProgress) {
+                        incoming.nextReviewTimestamp
+                    } else if (existing.nextReviewTimestamp > 0L) {
+                        existing.nextReviewTimestamp
+                    } else {
+                        incoming.nextReviewTimestamp
+                    }
                 )
             }
 
             val finalDeletedIds: Set<String>
             val finalCustomFolders: Set<String>
             val finalOverrides: Map<String, String>
-            val finalModules: List<StudyModule>
+            val rawFinalModules: List<StudyModule>
             val finalFolderOrder: List<String>
 
             if (replaceExisting) {
@@ -1917,7 +2321,7 @@ class QuizRepository(private val context: Context) {
                     mod.copy(category = resolvedCat, cards = updatedCards)
                 }
 
-                finalModules = if (incomingModuleOrder.isNotEmpty()) {
+                rawFinalModules = if (incomingModuleOrder.isNotEmpty()) {
                     val byId = rawAll.associateBy { it.id }
                     val ordered = incomingModuleOrder.mapNotNull { byId[it] }
                     val remaining = rawAll.filter { it.id !in incomingModuleOrder.toSet() }
@@ -1926,13 +2330,12 @@ class QuizRepository(private val context: Context) {
                     rawAll
                 }
 
-                val categoriesFromMods = finalModules.map { it.category.trim().ifBlank { "Общее" } }
+                val categoriesFromMods = rawFinalModules.map { it.category.trim().ifBlank { "Общее" } }
                 finalFolderOrder = (incomingFolderOrder + categoriesFromMods + finalCustomFolders)
                     .map { it.trim() }
                     .filter { it.isNotBlank() }
                     .distinctBy { it.lowercase() }
             } else {
-                // Safe Merge Mode
                 val currentDeleted = prefs.getString("deleted_module_ids", "")
                     .orEmpty()
                     .split(",")
@@ -1955,7 +2358,6 @@ class QuizRepository(private val context: Context) {
 
                 val currentById = _modules.value.associateBy { it.id }.toMutableMap()
 
-                // Merge incoming custom modules
                 val mergedCustomList = mutableListOf<StudyModule>()
                 val currentCustom = _modules.value.filter { !it.id.startsWith("seed_") }.toMutableList()
                 for (incMod in incomingCustomMods) {
@@ -1983,7 +2385,6 @@ class QuizRepository(private val context: Context) {
                 }
                 val allCustom = mergedCustomList + currentCustom
 
-                // Merge seed modules and progress
                 val incSeedsById = incomingModifiedSeeds.associateBy { it.id }
                 val currentSeeds = _modules.value.filter { it.id.startsWith("seed_") }.ifEmpty { createSeedModules() }
                 val mergedSeeds = currentSeeds.map { seedMod ->
@@ -2013,7 +2414,7 @@ class QuizRepository(private val context: Context) {
                 }
 
                 val combinedAll = allCustom + mergedSeeds
-                finalModules = if (incomingModuleOrder.isNotEmpty()) {
+                rawFinalModules = if (incomingModuleOrder.isNotEmpty()) {
                     val byId = combinedAll.associateBy { it.id }
                     val ordered = incomingModuleOrder.mapNotNull { byId[it] }
                     val remaining = combinedAll.filter { it.id !in incomingModuleOrder.toSet() }
@@ -2022,19 +2423,21 @@ class QuizRepository(private val context: Context) {
                     combinedAll
                 }
 
-                val categoriesFromMods = finalModules.map { it.category.trim().ifBlank { "Общее" } }
+                val categoriesFromMods = rawFinalModules.map { it.category.trim().ifBlank { "Общее" } }
                 finalFolderOrder = (incomingFolderOrder + _folderOrder.value + categoriesFromMods + finalCustomFolders)
                     .map { it.trim() }
                     .filter { it.isNotBlank() }
                     .distinctBy { it.lowercase() }
             }
 
-            // Update in-memory state flows
+            // Старые резервные копии: приводим SM-2-поля к допустимым значениям, но не придумываем
+            // расписание там, где его не было (nextReviewTimestamp == 0 остаётся «без расписания»).
+            val finalModules = rawFinalModules.map { it.withSanitizedSchedules() }
+
             _customFolders.value = finalCustomFolders
             _folderOrder.value = finalFolderOrder
             _modules.value = finalModules
 
-            // Update user stats
             val totalMastered = finalModules.sumOf { m -> m.cards.count { it.status == CardMasteryStatus.MASTERED } }
             val incomingStatsObj = root.optJSONObject("userStats")
             val currentStats = _userStats.value
@@ -2050,7 +2453,6 @@ class QuizRepository(private val context: Context) {
             }
             _userStats.value = updatedStats
 
-            // Restore language/theme if present in full replace mode
             if (replaceExisting) {
                 val langCode = root.optString("activeLanguage", "")
                 AppLanguage.entries.find { it.code == langCode }?.let { _activeLanguage.value = it }
@@ -2094,6 +2496,7 @@ class QuizRepository(private val context: Context) {
         var learning = 0
         var needsReview = 0
         var starred = 0
+        val dueNow = ReviewQueue.build(allMods, System.currentTimeMillis()).totalDue
         for (mod in allMods) {
             totalCards += mod.cards.size
             for (c in mod.cards) {
@@ -2119,7 +2522,8 @@ class QuizRepository(private val context: Context) {
             learningCards = learning,
             needsReviewCards = needsReview,
             starredCards = starred,
-            foldersCount = foldersCount
+            foldersCount = foldersCount,
+            dueCards = dueNow
         )
     }
 
@@ -2135,6 +2539,7 @@ class QuizRepository(private val context: Context) {
                 put("isVerified", mod.isVerified)
                 put("colorHex", mod.colorHex)
                 put("createdTimestamp", mod.createdTimestamp)
+                put("lastModifiedTimestamp", mod.lastModifiedTimestamp)
                 val cardsArr = JSONArray()
                 mod.cards.forEach { c ->
                     cardsArr.put(JSONObject().apply {
@@ -2154,6 +2559,10 @@ class QuizRepository(private val context: Context) {
                         put("repetitions", c.repetitions)
                         put("lapses", c.lapses)
                         put("nextReviewTimestamp", c.nextReviewTimestamp)
+                        if (!c.imagePath.isNullOrBlank()) {
+                            put("imagePath", c.imagePath)
+                            put("imageOnBack", c.imageOnBack)
+                        }
                     })
                 }
                 put("cards", cardsArr)
@@ -2175,12 +2584,31 @@ class QuizRepository(private val context: Context) {
                 val obj = arr.optJSONObject(i) ?: continue
                 val modId = obj.optString("id").ifBlank { "user_" + UUID.randomUUID().toString() }
                 val cardsArr = obj.optJSONArray("cards") ?: JSONArray()
+                // Формат экспорта одного модуля: у карточки imageKey, сами картинки — в разделе images.
+                val embeddedImages = obj.optJSONObject("images")
+                val restoredByKey = HashMap<String, String>()
                 val cards = mutableListOf<Flashcard>()
                 for (j in 0 until cardsArr.length()) {
                     val cObj = cardsArr.optJSONObject(j) ?: continue
                     val term = cObj.optString("term").trim()
                     val def = cObj.optString("definition").trim()
                     if (term.isBlank() && def.isBlank()) continue
+                    var cardImagePath: String? = cObj.optString("imagePath").takeIf { CardImageStore.isValidPath(it) }
+                    val imageKey = cObj.optString("imageKey")
+                    if (cardImagePath == null && imageKey.isNotBlank() && embeddedImages != null) {
+                        cardImagePath = restoredByKey[imageKey]
+                        if (cardImagePath == null) {
+                            val encoded = embeddedImages.optString(imageKey)
+                            if (encoded.isNotBlank()) {
+                                cardImagePath = try {
+                                    imageStore.saveRaw(Base64.decode(encoded, Base64.DEFAULT))
+                                } catch (_: IllegalArgumentException) {
+                                    null
+                                }
+                                if (cardImagePath != null) restoredByKey[imageKey] = cardImagePath
+                            }
+                        }
+                    }
                     val score = cObj.optInt("masteryScore", if (cObj.optBoolean("isMastered", false)) 2 else 0).coerceIn(0, 2)
                     cards.add(
                         Flashcard(
@@ -2200,10 +2628,13 @@ class QuizRepository(private val context: Context) {
                             intervalDays = cObj.optInt("intervalDays", 0),
                             repetitions = cObj.optInt("repetitions", 0),
                             lapses = cObj.optInt("lapses", 0),
-                            nextReviewTimestamp = cObj.optLong("nextReviewTimestamp", 0L)
+                            nextReviewTimestamp = cObj.optLong("nextReviewTimestamp", 0L),
+                            imagePath = cardImagePath,
+                            imageOnBack = cardImagePath != null && cObj.optBoolean("imageOnBack", false)
                         )
                     )
                 }
+                val createdAt = obj.optLong("createdTimestamp", System.currentTimeMillis())
                 list.add(
                     StudyModule(
                         id = modId,
@@ -2214,7 +2645,8 @@ class QuizRepository(private val context: Context) {
                         isVerified = obj.optBoolean("isVerified", false),
                         colorHex = obj.optLong("colorHex", 0xFF16A34A),
                         cards = cards,
-                        createdTimestamp = obj.optLong("createdTimestamp", System.currentTimeMillis())
+                        createdTimestamp = createdAt,
+                        lastModifiedTimestamp = obj.optLong("lastModifiedTimestamp", createdAt)
                     )
                 )
             }
@@ -2222,9 +2654,7 @@ class QuizRepository(private val context: Context) {
         return list
     }
 
-    // --- Rich Seed Modules with 150+ cards total ---
     private fun createSeedModules(): List<StudyModule> {
-        // 1. English Phrasal Verbs & Idioms (22 cards)
         val englishModule = StudyModule(
             id = "seed_english",
             title = "English: Top Phrasal Verbs & Advanced Idioms",
@@ -2259,7 +2689,6 @@ class QuizRepository(private val context: Context) {
             )
         )
 
-        // 2. IT & Программирование (20 cards)
         val itModule = StudyModule(
             id = "seed_it",
             title = "IT & Программирование: Computer Science & Kotlin",
@@ -2292,7 +2721,6 @@ class QuizRepository(private val context: Context) {
             )
         )
 
-        // 3. Анатомия и физиология человека (20 cards)
         val anatomyModule = StudyModule(
             id = "seed_anatomy",
             title = "Анатомия и физиология человека",
@@ -2325,7 +2753,6 @@ class QuizRepository(private val context: Context) {
             )
         )
 
-        // 4. Мировая география: Страны, столицы и достопримечательности (22 cards)
         val geoModule = StudyModule(
             id = "seed_geo",
             title = "Мировая география: Страны и столицы",
@@ -2360,7 +2787,6 @@ class QuizRepository(private val context: Context) {
             )
         )
 
-        // 5. История и мировые цивилизации (20 cards)
         val historyModule = StudyModule(
             id = "seed_history",
             title = "История: Великие эпохи и цивилизации",
@@ -2393,7 +2819,6 @@ class QuizRepository(private val context: Context) {
             )
         )
 
-        // 6. Español Práctico (20 cards)
         val spanishModule = StudyModule(
             id = "seed_spanish",
             title = "Español Práctico: Фразы для общения",
@@ -2426,7 +2851,6 @@ class QuizRepository(private val context: Context) {
             )
         )
 
-        // 7. Стереометрия и формулы геометрии (16 cards)
         val geometryModule = StudyModule(
             id = "seed_geometry",
             title = "Стереометрия и формулы геометрии: 3D фигуры",
@@ -2455,7 +2879,6 @@ class QuizRepository(private val context: Context) {
             )
         )
 
-        // 8. Общая физика и законы природы (18 cards)
         val physicsModule = StudyModule(
             id = "seed_physics",
             title = "Общая физика и законы природы",

@@ -58,7 +58,6 @@ fun ConeDiagram() {
             val w = size.width
             val h = size.height
 
-            // Cone parameters
             val apex = Offset(w * 0.38f, h * 0.12f)
             val baseCenter = Offset(w * 0.38f, h * 0.78f)
             val rx = w * 0.24f
@@ -67,10 +66,8 @@ fun ConeDiagram() {
             val leftBase = Offset(baseCenter.x - rx, baseCenter.y)
             val rightBase = Offset(baseCenter.x + rx, baseCenter.y)
 
-            // Draw base ellipse (lower visible half and upper dashed half)
             val baseRect = Rect(baseCenter.x - rx, baseCenter.y - ry, baseCenter.x + rx, baseCenter.y + ry)
 
-            // Upper half of base ellipse (dashed)
             drawArc(
                 color = Color(0xFF263238),
                 startAngle = 180f,
@@ -84,7 +81,6 @@ fun ConeDiagram() {
                 )
             )
 
-            // Lower half of base ellipse (solid)
             drawArc(
                 color = Color(0xFF263238),
                 startAngle = 0f,
@@ -95,7 +91,6 @@ fun ConeDiagram() {
                 style = Stroke(width = 4f)
             )
 
-            // Lateral cone edges
             drawLine(
                 color = Color(0xFF263238),
                 start = apex,
@@ -111,7 +106,6 @@ fun ConeDiagram() {
                 cap = StrokeCap.Round
             )
 
-            // Height line (dashed pink)
             drawLine(
                 color = Color(0xFFE91E63),
                 start = apex,
@@ -121,7 +115,6 @@ fun ConeDiagram() {
                 cap = StrokeCap.Round
             )
 
-            // Radius line (blue solid)
             drawLine(
                 color = Color(0xFF2979FF),
                 start = baseCenter,
@@ -130,12 +123,10 @@ fun ConeDiagram() {
                 cap = StrokeCap.Round
             )
 
-            // Draw apex point
             drawCircle(color = Color(0xFFE91E63), radius = 5f, center = apex)
             drawCircle(color = Color(0xFF2979FF), radius = 5f, center = baseCenter)
         }
 
-        // Formula & labels overlay
         Text(
             text = "h",
             color = Color(0xFFE91E63),
@@ -175,7 +166,6 @@ fun HeartDiagram() {
             val cx = w * 0.45f
             val cy = h * 0.5f
 
-            // Venous right side (Blue)
             val bluePath = Path().apply {
                 moveTo(cx - 20f, cy - 50f)
                 cubicTo(cx - 70f, cy - 40f, cx - 80f, cy + 10f, cx - 50f, cy + 50f)
@@ -186,7 +176,6 @@ fun HeartDiagram() {
             drawPath(path = bluePath, color = Color(0xFF00ACC1))
             drawPath(path = bluePath, color = Color(0xFF006064), style = Stroke(width = 4f))
 
-            // Arterial left side (Red / Crimson)
             val redPath = Path().apply {
                 moveTo(cx + 20f, cy - 50f)
                 cubicTo(cx + 70f, cy - 40f, cx + 80f, cy + 10f, cx + 50f, cy + 50f)
@@ -197,14 +186,12 @@ fun HeartDiagram() {
             drawPath(path = redPath, color = Color(0xFFEF5350))
             drawPath(path = redPath, color = Color(0xFFB71C1C), style = Stroke(width = 4f))
 
-            // Aorta arch on top
             val aortaPath = Path().apply {
                 moveTo(cx - 15f, cy - 40f)
                 cubicTo(cx - 10f, cy - 80f, cx + 40f, cy - 80f, cx + 30f, cy - 45f)
             }
             drawPath(path = aortaPath, color = Color(0xFFE53935), style = Stroke(width = 18f, cap = StrokeCap.Round))
 
-            // Vena cava & pulmonary vessels
             drawLine(
                 color = Color(0xFF0288D1),
                 start = Offset(cx - 40f, cy - 35f),
@@ -213,7 +200,6 @@ fun HeartDiagram() {
                 cap = StrokeCap.Round
             )
 
-            // Inner ventricular septum dividing line
             drawLine(
                 color = Color.White,
                 start = Offset(cx, cy - 25f),
@@ -221,14 +207,12 @@ fun HeartDiagram() {
                 strokeWidth = 6f
             )
 
-            // Pointer arrow to ventricle (as in Screenshot 3!)
             val arrowPath = Path().apply {
                 moveTo(w * 0.78f, cy + 40f)
                 cubicTo(w * 0.72f, cy + 30f, w * 0.65f, cy + 35f, cx + 32f, cy + 38f)
             }
             drawPath(path = arrowPath, color = Color(0xFF304FFE), style = Stroke(width = 5f, cap = StrokeCap.Round))
 
-            // Arrow head
             val arrowHead = Path().apply {
                 moveTo(cx + 32f, cy + 38f)
                 lineTo(cx + 44f, cy + 30f)
@@ -259,11 +243,9 @@ fun ChromosomeDnaDiagram() {
             val cx = w * 0.5f
             val cy = h * 0.5f
 
-            // Chromosome X shape with rounded chromatids
             val chromoColor = Color(0xFF1E88E5)
             val strokeColor = Color(0xFF0D47A1)
 
-            // Arm 1 (Top-Left to Bottom-Right)
             drawLine(
                 color = chromoColor,
                 start = Offset(cx - 50f, cy - 65f),
@@ -271,7 +253,6 @@ fun ChromosomeDnaDiagram() {
                 strokeWidth = 28f,
                 cap = StrokeCap.Round
             )
-            // Arm 2 (Top-Right to Bottom-Left)
             drawLine(
                 color = chromoColor,
                 start = Offset(cx + 50f, cy - 65f),
@@ -280,11 +261,9 @@ fun ChromosomeDnaDiagram() {
                 cap = StrokeCap.Round
             )
 
-            // Centromere (Center waist)
             drawCircle(color = Color(0xFF64B5F6), radius = 16f, center = Offset(cx, cy))
             drawCircle(color = strokeColor, radius = 16f, center = Offset(cx, cy), style = Stroke(3f))
 
-            // DNA ribbon accents in background
             val dnaPath = Path().apply {
                 moveTo(w * 0.15f, cy - 40f)
                 cubicTo(w * 0.25f, cy - 70f, w * 0.35f, cy - 20f, w * 0.45f, cy - 50f)
@@ -319,7 +298,6 @@ fun WindTurbineDiagram() {
             val cx = w * 0.35f
             val groundY = h * 0.82f
 
-            // Tower
             val towerPath = Path().apply {
                 moveTo(cx - 6f, groundY)
                 lineTo(cx - 3f, h * 0.25f)
@@ -329,18 +307,13 @@ fun WindTurbineDiagram() {
             }
             drawPath(path = towerPath, color = Color(0xFF78909C))
 
-            // Turbine blades
             val hub = Offset(cx, h * 0.25f)
             drawCircle(color = Color(0xFF37474F), radius = 7f, center = hub)
 
-            // Blade 1 (up)
             drawLine(color = Color(0xFF00ACC1), start = hub, end = Offset(hub.x, hub.y - 45f), strokeWidth = 8f, cap = StrokeCap.Round)
-            // Blade 2 (down-right)
             drawLine(color = Color(0xFF00ACC1), start = hub, end = Offset(hub.x + 38f, hub.y + 25f), strokeWidth = 8f, cap = StrokeCap.Round)
-            // Blade 3 (down-left)
             drawLine(color = Color(0xFF00ACC1), start = hub, end = Offset(hub.x - 38f, hub.y + 25f), strokeWidth = 8f, cap = StrokeCap.Round)
 
-            // Flowing Water Waves on right side (Hydro dam)
             for (i in 0..2) {
                 val waveY = h * 0.45f + i * 22f
                 val wavePath = Path().apply {

@@ -1,5 +1,6 @@
 package com.example.quizapp.ui.screens
 
+import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
@@ -19,9 +20,10 @@ import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.filled.DriveFileMove
+import androidx.compose.material.icons.automirrored.filled.Sort
 import androidx.compose.material.icons.filled.Add
-import androidx.compose.material.icons.filled.ArrowDownward
-import androidx.compose.material.icons.filled.ArrowUpward
+import androidx.compose.material.icons.filled.ArrowDropDown
+import androidx.compose.material.icons.filled.Check
 import androidx.compose.material.icons.filled.Clear
 import androidx.compose.material.icons.filled.CreateNewFolder
 import androidx.compose.material.icons.filled.DeleteOutline
@@ -35,6 +37,7 @@ import androidx.compose.material.icons.filled.Search
 import androidx.compose.material.icons.filled.Style
 import androidx.compose.material.icons.outlined.Home
 import androidx.compose.material3.AlertDialog
+import androidx.compose.material3.AssistChip
 import androidx.compose.material3.Button
 import androidx.compose.material3.ButtonDefaults
 import androidx.compose.material3.CardDefaults
@@ -43,6 +46,7 @@ import androidx.compose.material3.DropdownMenu
 import androidx.compose.material3.DropdownMenuItem
 import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.material3.FilterChip
+import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
 import androidx.compose.material3.MaterialTheme
@@ -64,6 +68,7 @@ import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateMapOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
@@ -72,9 +77,44 @@ import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
+import com.example.quizapp.data.algorithm.ReviewSnapshot
 import com.example.quizapp.data.locale.LocalStrings
 import com.example.quizapp.data.model.AppLanguage
 import com.example.quizapp.data.model.StudyModule
+import androidx.compose.foundation.background
+import androidx.compose.foundation.lazy.rememberLazyListState
+import androidx.compose.foundation.gestures.scrollBy
+import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.mutableFloatStateOf
+import androidx.compose.runtime.mutableStateListOf
+import androidx.compose.runtime.snapshotFlow
+import androidx.compose.runtime.withFrameNanos
+import androidx.compose.ui.graphics.graphicsLayer
+import androidx.compose.ui.hapticfeedback.HapticFeedbackType
+import androidx.compose.ui.platform.LocalDensity
+import androidx.compose.ui.platform.LocalHapticFeedback
+import androidx.compose.ui.zIndex
+import com.example.quizapp.ui.components.holdToDrag
+import kotlinx.coroutines.delay
+import kotlinx.coroutines.launch
+import androidx.compose.runtime.rememberCoroutineScope
+import androidx.compose.animation.core.tween
+import androidx.compose.animation.core.animate
+import androidx.compose.ui.unit.IntOffset
+import androidx.compose.foundation.layout.offset
+import androidx.compose.ui.draw.clipToBounds
+import androidx.compose.ui.layout.onSizeChanged
+import androidx.compose.animation.core.Animatable
+import androidx.compose.animation.core.Spring
+import androidx.compose.animation.core.animateFloatAsState
+import androidx.compose.animation.core.spring
+import androidx.compose.runtime.derivedStateOf
+import kotlin.math.roundToInt
+import androidx.compose.foundation.layout.RowScope
+import androidx.compose.runtime.key
+import kotlinx.coroutines.flow.filterNotNull
+import kotlinx.coroutines.flow.first
+import java.util.Locale
 
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
@@ -84,13 +124,18 @@ fun LibraryScreen(
     customFolders: Set<String> = emptySet(),
     folderOrder: List<String> = emptyList(),
     initialTab: Int = 0,
+    /** Очередь повторений: вкладка «Требуют повторения» показывает модули с наступившим сроком. */
+    reviewSnapshot: ReviewSnapshot = ReviewSnapshot(),
+    initialSortOrder: ModuleSortOrder = ModuleSortOrder.NAME_ASC,
+    onSortOrderChange: (ModuleSortOrder) -> Unit = {},
     onSelectModule: (StudyModule) -> Unit,
     onCreateModule: () -> Unit,
     onDeleteModule: (String) -> Unit,
     onUpdateModuleCategory: (String, String) -> Unit = { _, _ -> },
     onCreateFolder: (String) -> Unit = {},
     onRenameFolder: (String, String) -> Unit = { _, _ -> },
-    onMoveFolderOrder: (String, Int) -> Unit = { _, _ -> },
+    /** Новый порядок папок после переноса пальцем (удержание 1,5 с, затем перетаскивание). */
+    onSetFolderOrder: (List<String>) -> Unit = {},
     onDeleteFolder: (String) -> Unit = {},
     onAddModulesToFolder: (String, Set<String>) -> Unit = { _, _ -> },
     onRemoveModulesFromFolder: (String, Set<String>) -> Unit = { _, _ -> },
@@ -99,20 +144,23 @@ fun LibraryScreen(
     val s = LocalStrings.current
     var searchQuery by remember { mutableStateOf("") }
     var selectedTab by remember(initialTab) { mutableIntStateOf(initialTab) }
+    var sortOrder by rememberSaveable { mutableStateOf(initialSortOrder) }
+    var sortMenuExpanded by remember { mutableStateOf(false) }
+    // Локаль для сравнения названий: язык интерфейса приложения
+    val sortLocale = remember(activeLanguage) { Locale.forLanguageTag(activeLanguage.code) }
     val filterTabs = remember(s) {
         listOf(s.allTermsTab, "Мои карточки", s.learningLabel, s.needsReviewTitle, s.masteredLabel, "⭐ Избранные")
     }
 
-    // Collapse/Expand state for folders (default is expanded)
+    // Состояние папок: по умолчанию все свёрнуты (при поиске раскрываются, пока пользователь не нажал сам)
     val expandedFolders = remember { mutableStateMapOf<String, Boolean>() }
 
-    // Dialog state for managing folder contents
     var folderManaging by remember { mutableStateOf<String?>(null) }
     var showCreateFolderDialog by remember { mutableStateOf(false) }
     var newFolderNameInput by remember { mutableStateOf("") }
     var moduleToMove by remember { mutableStateOf<StudyModule?>(null) }
 
-    val filteredModules = remember(modules, searchQuery, selectedTab) {
+    val filteredModules = remember(modules, searchQuery, selectedTab, reviewSnapshot) {
         val query = searchQuery.trim()
         modules.filter { mod ->
             val matchesQuery = query.isBlank() ||
@@ -122,7 +170,7 @@ fun LibraryScreen(
             val matchesTab = when (selectedTab) {
                 1 -> !mod.id.startsWith("seed_")
                 2 -> mod.learningCount > 0 || (mod.masteredCount > 0 && mod.masteredCount < mod.cards.size)
-                3 -> mod.needsReviewCount > 0
+                3 -> reviewSnapshot.dueCountFor(mod.id) > 0
                 4 -> mod.masteredCount > 0
                 5 -> mod.starredCount > 0
                 else -> true
@@ -131,7 +179,6 @@ fun LibraryScreen(
         }
     }
 
-    // Canonical ordered list of all known folders (for Move/Manage dialogs and ordering)
     val allFolderNames = remember(modules, customFolders, folderOrder) {
         val fromModules = modules.map { it.category.trim().ifBlank { "Общее" } }
         val customClean = customFolders.map { it.trim() }.filter { it.isNotBlank() }
@@ -141,38 +188,230 @@ fun LibraryScreen(
             .distinctBy { it.lowercase() }
     }
 
-    // Fast O(M + F) grouping that ONLY shows folders with matching modules in filtered tabs/searches,
-    // and places empty custom folders only in the "Все" tab after populated folders unless explicitly ordered.
-    val groupedByCategory = remember(filteredModules, customFolders, allFolderNames, selectedTab, searchQuery) {
+    // Папки идут строго в сохранённом порядке (его меняет перенос пальцем);
+    // в фильтрах и поиске показываются только папки с подходящими модулями, пустые свои папки — только во вкладке «Все».
+    val groupedByCategory = remember(filteredModules, customFolders, allFolderNames, selectedTab, searchQuery, sortOrder, sortLocale) {
         val byLowerCat = filteredModules.groupBy { it.category.trim().ifBlank { "Общее" }.lowercase() }
         val customLowerSet = customFolders.map { it.trim().lowercase() }.toSet()
         val showEmptyCustomFolders = selectedTab == 0 && searchQuery.isBlank()
 
-        val populatedEntries = mutableListOf<Pair<String, List<StudyModule>>>()
-        val emptyCustomEntries = mutableListOf<Pair<String, List<StudyModule>>>()
-
+        val map = linkedMapOf<String, List<StudyModule>>()
         for (folderName in allFolderNames) {
             val key = folderName.lowercase()
             val list = byLowerCat[key].orEmpty()
             if (list.isNotEmpty()) {
-                populatedEntries.add(folderName to list)
+                map[folderName] = sortModules(list, sortOrder, sortLocale)
             } else if (showEmptyCustomFolders && key in customLowerSet) {
-                emptyCustomEntries.add(folderName to emptyList())
+                map[folderName] = emptyList()
             }
-        }
-
-        val map = linkedMapOf<String, List<StudyModule>>()
-        for ((name, list) in populatedEntries) {
-            map[name] = list
-        }
-        for ((name, list) in emptyCustomEntries) {
-            map[name] = list
         }
         map
     }
 
-    val visibleFolderKeys = remember(groupedByCategory) {
+    // ключи через equals, а у Map он не зависит от порядка ключей. Папки с тем же составом, но в новом порядке
+    // считались «неизменёнными», remember отдавал старый порядок, и после переноса список откатывался.
+    val visibleFolderKeys = remember(groupedByCategory, allFolderNames) {
         groupedByCategory.keys.toList()
+    }
+
+    // Перенос папок пальцем: удержать 1 с, затем вести вверх-вниз
+    // Пока папку несут, поверх списка показывается «слой сортировки»: заголовки папок (свёрнутые), положение
+    // которых считается по простой модели (порядок + измеренные высоты), как у профилей ИИ. Сам LazyColumn
+    // под слоем не меняется, поэтому жест не обрывается, а строки не прыгают из-за пересчёта раскладки списка.
+    // Новый порядок сохраняется сразу при отпускании.
+    val listState = rememberLazyListState()
+    val haptic = LocalHapticFeedback.current
+    val density = LocalDensity.current
+    val dragScope = rememberCoroutineScope()
+    var draggingFolder by remember { mutableStateOf<String?>(null) }
+    // Где сейчас верх переносимой строки (px от верха списка). Меняется только пальцем.
+    var dragTop by remember { mutableFloatStateOf(0f) }
+    // Где начинается слой сортировки (px от верха списка): по первой папке, чтобы поиск и фильтры не пропадали.
+    var overlayTop by remember { mutableFloatStateOf(0f) }
+    var overlayScroll by remember { mutableFloatStateOf(0f) }
+    var listViewportHeight by remember { mutableFloatStateOf(0f) }
+    // Палец отпущен: папка плавно «садится» на своё место, новые жесты в это время игнорируются.
+    var dragSettling by remember { mutableStateOf(false) }
+    // После отпускания держим слой, пока репозиторий не отдаст новый порядок (чтобы список не мигал).
+    var orderCommitting by remember { mutableStateOf(false) }
+    val dragOrder = remember { mutableStateListOf<String>() }
+    val folderRowHeights = remember { mutableStateMapOf<String, Int>() }
+    // Переносить можно только в полном списке папок: без поиска и фильтров, если папок больше одной.
+    val reorderEnabled = selectedTab == 0 && searchQuery.isBlank() && visibleFolderKeys.size > 1
+    val showReorderLayer = draggingFolder != null || orderCommitting
+    val rowGapPx = with(density) { 12.dp.toPx() }
+    // Высота строки-заголовка в обычном списке: пока слой не измерил свои строки, берём её.
+    var rowHeightHint by remember { mutableFloatStateOf(0f) }
+    val defaultRowPx = with(density) { 44.dp.toPx() }
+
+    fun rowHeightOf(name: String): Float =
+        folderRowHeights[name]?.toFloat() ?: (if (rowHeightHint > 0f) rowHeightHint else defaultRowPx)
+
+    // Верх каждой строки внутри слоя (px от начала колонки слоя) при текущем порядке. Считается один раз при
+    // изменении порядка или высот (префиксные суммы), а не заново в каждой строке на каждом кадре.
+    val layerSlots by remember {
+        derivedStateOf {
+            val result = HashMap<String, Float>(dragOrder.size * 2)
+            var y = 0f
+            for (other in dragOrder) {
+                result[other] = y
+                y += rowHeightOf(other) + rowGapPx
+            }
+            result
+        }
+    }
+
+    fun layerSlotTop(name: String): Float = layerSlots[name] ?: 0f
+
+    /**
+     * Куда сейчас «попадает» переносимая строка: ближайшая к её середине строка слоя — туда и переставляем
+     * (за один шаг можно перескочить сразу несколько папок, быстрый палец ничего не пропускает).
+     * Чтобы порядок не дребезжал на границе двух строк, у собственной ячейки (строка + половины промежутков)
+     * есть «липкая» зона: пока середина не вышла за ячейку больше чем на 15% шага, остаёмся на месте.
+     * После перестановки граница оказывается ровно посередине между старым и новым положением, так что
+     * для обратной перестановки палец должен пройти запас в обе стороны (≈30% шага), а не пару пикселей.
+     */
+    fun reorderStep(name: String) {
+        val current = dragOrder.indexOf(name)
+        if (current < 0) return
+        val center = dragTop + rowHeightOf(name) / 2f
+        val halfGap = rowGapPx / 2f
+        var pos = overlayTop - overlayScroll
+        var bestIndex = current
+        var bestDistance = Float.MAX_VALUE
+        for ((i, other) in dragOrder.withIndex()) {
+            val h = rowHeightOf(other)
+            if (i == current) {
+                val stick = (h + rowGapPx) * 0.15f
+                if (center >= pos - halfGap - stick && center <= pos + h + halfGap + stick) return
+            }
+            val distance = kotlin.math.abs(center - (pos + h / 2f))
+            if (distance < bestDistance) {
+                bestDistance = distance
+                bestIndex = i
+            }
+            pos += h + rowGapPx
+        }
+        if (bestIndex != current) {
+            dragOrder.add(bestIndex, dragOrder.removeAt(current))
+            haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
+        }
+    }
+
+    val startFolderDrag: (String) -> Unit = start@{ name ->
+        if (draggingFolder != null || dragSettling) return@start
+        val info = listState.layoutInfo
+        val headers = info.visibleItemsInfo.filter { (it.key as? String)?.startsWith("folder_header_") == true }
+        val dragged = headers.firstOrNull { it.key == "folder_header_$name" } ?: return@start
+        val firstName = (headers.first().key as String).removePrefix("folder_header_")
+        // Слой начинается там, где стоит первая папка: всё, что выше (поиск, фильтры), остаётся на месте.
+        overlayTop = if (firstName == visibleFolderKeys.firstOrNull()) {
+            (headers.first().offset - info.viewportStartOffset).coerceAtLeast(0).toFloat()
+        } else {
+            0f
+        }
+        overlayScroll = 0f
+        rowHeightHint = dragged.size.toFloat()
+        dragOrder.clear()
+        dragOrder.addAll(visibleFolderKeys)
+        // Слой рисует папки плотно, друг под другом (развёрнутые папки в обычном списке занимают больше места),
+        // поэтому начинаем со СВОЕГО места в слое, а не с положения в списке: иначе при развёрнутой папке выше
+        // строка сразу «улетала» бы в чужой слот. Дальше она идёт за пальцем с тем же смещением.
+        val slot = layerSlotTop(name)
+        // Папок много, и переносимая может лежать далеко от начала списка: прокручиваем слой так, чтобы её строка
+        // оказалась там же, где заголовок был на экране (под пальцем), и осталась видимой. Если так не выходит
+        // (папка у самого начала), строка стоит на своём месте в слое.
+        val headerTop = (dragged.offset - info.viewportStartOffset).toFloat()
+        val contentHeight = visibleFolderKeys.size * rowHeightHint + rowGapPx * (visibleFolderKeys.size - 1).coerceAtLeast(0)
+        val maxScroll = (contentHeight - (listViewportHeight - overlayTop)).coerceAtLeast(0f)
+        overlayScroll = (overlayTop + slot - headerTop).coerceIn(0f, maxScroll)
+        dragTop = overlayTop - overlayScroll + slot
+        orderCommitting = false
+        draggingFolder = name
+        haptic.performHapticFeedback(HapticFeedbackType.LongPress)
+    }
+
+    val dragFolderBy: (String, Float) -> Unit = drag@{ name, dy ->
+        if (draggingFolder != name || dragSettling) return@drag
+        // Строка не уходит за края слоя: не «улетает» под шапку или за нижнюю панель.
+        val maxTop = (listViewportHeight - rowHeightOf(name)).coerceAtLeast(overlayTop)
+        dragTop = (dragTop + dy).coerceIn(overlayTop, maxTop)
+    }
+
+    // Порядок сохраняется сразу в момент отпускания (и если жест прервался — тоже: то, что пользователь
+    // уже видит на экране, не должно пропадать). Затем папка плавно садится на место.
+    val endFolderDrag: (Boolean) -> Unit = { _ ->
+        val name = draggingFolder
+        if (name != null && !dragSettling) {
+            // Последнее движение пальца могло не дойти до покадровой проверки — учитываем его перед сохранением.
+            reorderStep(name)
+            dragSettling = true
+            val current = dragOrder.toList()
+            if (current != visibleFolderKeys) {
+                val newOrder = current +
+                    allFolderNames.filter { n -> current.none { it.equals(n, ignoreCase = true) } }
+                orderCommitting = true
+                onSetFolderOrder(newOrder)
+            }
+            dragScope.launch {
+                val target = overlayTop - overlayScroll + layerSlotTop(name)
+                if (kotlin.math.abs(target - dragTop) > 0.5f) {
+                    animate(
+                        initialValue = dragTop,
+                        targetValue = target,
+                        animationSpec = tween(durationMillis = 140)
+                    ) { value, _ -> dragTop = value }
+                }
+                draggingFolder = null
+                dragSettling = false
+            }
+        }
+    }
+
+    // Репозиторий отдал новый порядок (или прошла секунда) — убираем слой, под ним уже обычный список в новом порядке.
+    LaunchedEffect(orderCommitting, visibleFolderKeys) {
+        if (orderCommitting) {
+            if (visibleFolderKeys == dragOrder.toList()) {
+                orderCommitting = false
+            } else {
+                delay(1_000)
+                orderCommitting = false
+            }
+        }
+    }
+
+    // Пока папку несут: каждый кадр проверяем перестановку (палец может стоять, пока слой прокручивается)
+    // и плавно прокручиваем слой, если палец у верхнего или нижнего края. Скорость зависит от времени кадра
+    // (одинаково на 60 и 120 Гц) и растёт по мере приближения к краю, а не включается рывком.
+    LaunchedEffect(draggingFolder) {
+        val name = draggingFolder ?: return@LaunchedEffect
+        val edge = with(density) { 72.dp.toPx() }
+        val maxSpeed = with(density) { 800.dp.toPx() } // px в секунду у самого края
+        var lastNanos = 0L
+        while (true) {
+            val now = withFrameNanos { it }
+            val dt = if (lastNanos == 0L) 0f else ((now - lastNanos) / 1_000_000_000f).coerceAtMost(0.05f)
+            lastNanos = now
+            if (dragSettling) continue
+            reorderStep(name)
+            val h = rowHeightOf(name)
+            val contentHeight = dragOrder.sumOf { rowHeightOf(it).toDouble() }.toFloat() +
+                rowGapPx * (dragOrder.size - 1).coerceAtLeast(0)
+            val maxScroll = (contentHeight - (listViewportHeight - overlayTop)).coerceAtLeast(0f)
+            val toTop = dragTop - overlayTop
+            val toBottom = listViewportHeight - (dragTop + h)
+            val speed = when {
+                toTop < edge -> -maxSpeed * (0.15f + 0.85f * ((edge - toTop) / edge).coerceIn(0f, 1f))
+                toBottom < edge -> maxSpeed * (0.15f + 0.85f * ((edge - toBottom) / edge).coerceIn(0f, 1f))
+                else -> 0f
+            }
+            if (speed != 0f && dt > 0f) overlayScroll = (overlayScroll + speed * dt).coerceIn(0f, maxScroll)
+        }
+    }
+
+    // Обычный список всегда в сохранённом порядке; во время переноса его заслоняет слой сортировки.
+    val displayedFolders: List<Pair<String, List<StudyModule>>> = remember(groupedByCategory, allFolderNames) {
+        groupedByCategory.toList()
     }
 
     Scaffold(
@@ -257,14 +496,18 @@ fun LibraryScreen(
             }
         }
     ) { innerPadding ->
-        LazyColumn(
+        Box(
             modifier = Modifier
                 .fillMaxSize()
-                .padding(innerPadding),
+                .padding(innerPadding)
+                .onSizeChanged { listViewportHeight = it.height.toFloat() }
+        ) {
+        LazyColumn(
+            state = listState,
+            modifier = Modifier.fillMaxSize(),
             contentPadding = PaddingValues(bottom = 88.dp),
             verticalArrangement = Arrangement.spacedBy(12.dp)
         ) {
-            // Search Bar
             item(key = "search_bar") {
                 Box(modifier = Modifier.padding(horizontal = 16.dp, vertical = 4.dp)) {
                     OutlinedTextField(
@@ -308,25 +551,87 @@ fun LibraryScreen(
                 }
             }
 
-            // MD3 Filter Chips
             item(key = "filter_chips") {
-                LazyRow(
+                Row(
                     modifier = Modifier.fillMaxWidth(),
-                    contentPadding = PaddingValues(horizontal = 16.dp),
-                    horizontalArrangement = Arrangement.spacedBy(8.dp)
+                    verticalAlignment = Alignment.CenterVertically
                 ) {
-                    items(filterTabs.size) { index ->
-                        FilterChip(
-                            selected = selectedTab == index,
-                            onClick = { selectedTab = index },
-                            label = {
-                                Text(
-                                    text = filterTabs[index],
-                                    fontWeight = if (selectedTab == index) FontWeight.Bold else FontWeight.Medium
+                    LazyRow(
+                        modifier = Modifier.weight(1f),
+                        contentPadding = PaddingValues(start = 16.dp, end = 8.dp),
+                        horizontalArrangement = Arrangement.spacedBy(8.dp)
+                    ) {
+                        items(filterTabs.size) { index ->
+                            FilterChip(
+                                selected = selectedTab == index,
+                                onClick = { selectedTab = index },
+                                label = {
+                                    Text(
+                                        text = filterTabs[index],
+                                        fontWeight = if (selectedTab == index) FontWeight.Bold else FontWeight.Medium
+                                    )
+                                },
+                                modifier = Modifier.testTag("library_filter_tab_$index")
+                            )
+                        }
+                    }
+                    Box(modifier = Modifier.padding(end = 12.dp)) {
+                        Surface(
+                            onClick = { sortMenuExpanded = true },
+                            shape = RoundedCornerShape(8.dp),
+                            color = MaterialTheme.colorScheme.surface,
+                            border = BorderStroke(1.dp, MaterialTheme.colorScheme.outlineVariant),
+                            modifier = Modifier
+                                .size(32.dp)
+                                .testTag("library_sort_button")
+                        ) {
+                            Box(contentAlignment = Alignment.Center) {
+                                Icon(
+                                    imageVector = Icons.AutoMirrored.Filled.Sort,
+                                    contentDescription = s.sortTitle,
+                                    tint = MaterialTheme.colorScheme.onSurfaceVariant,
+                                    modifier = Modifier.size(18.dp)
                                 )
-                            },
-                            modifier = Modifier.testTag("library_filter_tab_$index")
-                        )
+                            }
+                        }
+                        DropdownMenu(
+                            expanded = sortMenuExpanded,
+                            onDismissRequest = { sortMenuExpanded = false }
+                        ) {
+                            ModuleSortOrder.entries.forEach { option ->
+                                if (option == ModuleSortOrder.CREATED_ASC ||
+                                    option == ModuleSortOrder.MODIFIED_ASC
+                                ) {
+                                    HorizontalDivider()
+                                }
+                                val isSelected = option == sortOrder
+                                DropdownMenuItem(
+                                    text = {
+                                        Text(
+                                            text = option.label(s),
+                                            fontWeight = if (isSelected) FontWeight.Bold else FontWeight.Normal
+                                        )
+                                    },
+                                    leadingIcon = {
+                                        if (isSelected) {
+                                            Icon(
+                                                imageVector = Icons.Default.Check,
+                                                contentDescription = null,
+                                                tint = MaterialTheme.colorScheme.primary
+                                            )
+                                        } else {
+                                            Spacer(modifier = Modifier.size(24.dp))
+                                        }
+                                    },
+                                    onClick = {
+                                        sortOrder = option
+                                        onSortOrderChange(option)
+                                        sortMenuExpanded = false
+                                    },
+                                    modifier = Modifier.testTag("library_sort_option_${option.name}")
+                                )
+                            }
+                        }
                     }
                 }
             }
@@ -396,118 +701,36 @@ fun LibraryScreen(
                 }
             }
 
-            groupedByCategory.forEach { (categoryName, categoryModules) ->
-                val isExpanded = expandedFolders[categoryName] ?: true
-                val folderIndex = visibleFolderKeys.indexOf(categoryName)
+            displayedFolders.forEach { (categoryName, categoryModules) ->
+                val isExpanded = expandedFolders[categoryName] ?: searchQuery.isNotBlank()
 
-                // Folder Header
                 item(key = "folder_header_$categoryName") {
                     Row(
                         modifier = Modifier
                             .fillMaxWidth()
-                            .clickable {
-                                expandedFolders[categoryName] = !isExpanded
-                            }
+                            .animateItem()
+                            .clickable { expandedFolders[categoryName] = !isExpanded }
+                            .holdToDrag(
+                                key = categoryName,
+                                enabled = reorderEnabled,
+                                onHoldStart = { startFolderDrag(categoryName) },
+                                onDrag = { dy -> dragFolderBy(categoryName, dy) },
+                                onDragEnd = { cancelled -> endFolderDrag(cancelled) }
+                            )
                             .padding(horizontal = 16.dp, vertical = 4.dp)
                             .testTag("folder_header_$categoryName"),
                         verticalAlignment = Alignment.CenterVertically
                     ) {
-                        Row(
-                            modifier = Modifier.weight(1f),
-                            verticalAlignment = Alignment.CenterVertically,
-                            horizontalArrangement = Arrangement.spacedBy(8.dp)
-                        ) {
-                            Text(
-                                text = categoryName,
-                                style = MaterialTheme.typography.titleMedium,
-                                fontWeight = FontWeight.Bold,
-                                color = MaterialTheme.colorScheme.onBackground,
-                                maxLines = 1,
-                                overflow = TextOverflow.Ellipsis
-                            )
-                            Surface(
-                                shape = RoundedCornerShape(8.dp),
-                                color = MaterialTheme.colorScheme.surfaceContainerHigh
-                            ) {
-                                Text(
-                                    text = "${categoryModules.size}",
-                                    style = MaterialTheme.typography.labelSmall,
-                                    fontWeight = FontWeight.SemiBold,
-                                    color = MaterialTheme.colorScheme.onSurfaceVariant,
-                                    modifier = Modifier.padding(horizontal = 7.dp, vertical = 2.dp)
-                                )
-                            }
-                        }
-
-                        // Up/Down folder reorder buttons when viewing all folders
-                        if (selectedTab == 0 && searchQuery.isBlank() && visibleFolderKeys.size > 1) {
-                            IconButton(
-                                onClick = { onMoveFolderOrder(categoryName, -1) },
-                                enabled = folderIndex > 0,
-                                modifier = Modifier
-                                    .size(32.dp)
-                                    .testTag("folder_move_up_$categoryName")
-                            ) {
-                                Icon(
-                                    imageVector = Icons.Default.ArrowUpward,
-                                    contentDescription = "Переместить папку выше",
-                                    tint = if (folderIndex > 0) MaterialTheme.colorScheme.onSurfaceVariant else MaterialTheme.colorScheme.outlineVariant,
-                                    modifier = Modifier.size(16.dp)
-                                )
-                            }
-                            IconButton(
-                                onClick = { onMoveFolderOrder(categoryName, 1) },
-                                enabled = folderIndex < visibleFolderKeys.lastIndex,
-                                modifier = Modifier
-                                    .size(32.dp)
-                                    .testTag("folder_move_down_$categoryName")
-                            ) {
-                                Icon(
-                                    imageVector = Icons.Default.ArrowDownward,
-                                    contentDescription = "Переместить папку ниже",
-                                    tint = if (folderIndex < visibleFolderKeys.lastIndex) MaterialTheme.colorScheme.onSurfaceVariant else MaterialTheme.colorScheme.outlineVariant,
-                                    modifier = Modifier.size(16.dp)
-                                )
-                            }
-                        }
-
-                        // Manage folder contents button (add / remove modules, rename)
-                        IconButton(
-                            onClick = { folderManaging = categoryName },
-                            modifier = Modifier
-                                .size(36.dp)
-                                .testTag("manage_folder_$categoryName")
-                        ) {
-                            Icon(
-                                imageVector = Icons.Default.Edit,
-                                contentDescription = "Изменить состав папки",
-                                tint = MaterialTheme.colorScheme.primary,
-                                modifier = Modifier.size(18.dp)
-                            )
-                        }
-
-                        Spacer(modifier = Modifier.width(2.dp))
-
-                        // Arrow to the right of the folder name to collapse/expand
-                        IconButton(
-                            onClick = {
-                                expandedFolders[categoryName] = !isExpanded
-                            },
-                            modifier = Modifier
-                                .size(36.dp)
-                                .testTag("toggle_folder_$categoryName")
-                        ) {
-                            Icon(
-                                imageVector = if (isExpanded) Icons.Default.KeyboardArrowUp else Icons.Default.KeyboardArrowDown,
-                                contentDescription = if (isExpanded) "Свернуть" else "Развернуть",
-                                tint = MaterialTheme.colorScheme.onSurfaceVariant,
-                                modifier = Modifier.size(22.dp)
-                            )
-                        }
+                        FolderHeaderRowContent(
+                            name = categoryName,
+                            count = categoryModules.size,
+                            isExpanded = isExpanded,
+                            onManage = { folderManaging = categoryName },
+                            onToggle = { expandedFolders[categoryName] = !isExpanded }
+                        )
                     }
                 }
 
-                // Render modules in folder only when expanded
                 if (isExpanded) {
                     if (categoryModules.isEmpty()) {
                         item(key = "empty_folder_$categoryName") {
@@ -538,6 +761,7 @@ fun LibraryScreen(
                         items(categoryModules, key = { "mod_${categoryName}_${it.id}" }) { mod ->
                             LibraryModuleMd3Row(
                                 module = mod,
+                                dateLabel = moduleDateLabel(mod, sortOrder, s, sortLocale),
                                 onClick = { onSelectModule(mod) },
                                 onMoveToFolder = { moduleToMove = mod },
                                 onRemoveFromFolder = if (!mod.category.equals("Общее", ignoreCase = true)) {
@@ -552,9 +776,46 @@ fun LibraryScreen(
                 }
             }
         }
+
+        // Слой сортировки папок: показывается только пока папку несут (и мгновение после отпускания).
+        if (showReorderLayer) {
+            Box(modifier = Modifier.fillMaxSize().clipToBounds()) {
+                Box(
+                    modifier = Modifier
+                        .offset { IntOffset(0, overlayTop.roundToInt()) }
+                        .fillMaxSize()
+                        .clipToBounds()
+                        .background(MaterialTheme.colorScheme.background)
+                        .testTag("folder_reorder_layer")
+                ) {
+                    Column(
+                        modifier = Modifier.graphicsLayer { translationY = -overlayScroll },
+                        verticalArrangement = Arrangement.spacedBy(12.dp)
+                    ) {
+                        val layerReady = dragOrder.all { folderRowHeights[it] != null }
+                        dragOrder.forEach { name ->
+                            key(name) {
+                                ReorderFolderRow(
+                                    name = name,
+                                    count = groupedByCategory[name]?.size ?: 0,
+                                    isDragged = draggingFolder == name,
+                                    dragging = draggingFolder != null,
+                                    ready = layerReady,
+                                    settling = dragSettling,
+                                    slot = layerSlotTop(name),
+                                    restTop = { overlayTop - overlayScroll + layerSlotTop(name) },
+                                    dragTop = { dragTop },
+                                    onHeight = { folderRowHeights[name] = it }
+                                )
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        }
     }
 
-    // Dialog: Manage Folder Contents (Rename, Add / remove modules with checkboxes, Delete)
     folderManaging?.let { folderName ->
         ManageFolderDialog(
             folderName = folderName,
@@ -589,7 +850,6 @@ fun LibraryScreen(
         )
     }
 
-    // Dialog: Create New Folder
     if (showCreateFolderDialog) {
         AlertDialog(
             onDismissRequest = { showCreateFolderDialog = false },
@@ -634,7 +894,6 @@ fun LibraryScreen(
         )
     }
 
-    // Dialog: Move Single Module to Folder
     moduleToMove?.let { mod ->
         MoveModuleDialog(
             module = mod,
@@ -915,6 +1174,7 @@ private fun MoveModuleDialog(
 @Composable
 private fun LibraryModuleMd3Row(
     module: StudyModule,
+    dateLabel: String? = null,
     onClick: () -> Unit,
     onMoveToFolder: () -> Unit,
     onRemoveFromFolder: (() -> Unit)?,
@@ -973,6 +1233,18 @@ private fun LibraryModuleMd3Row(
                     maxLines = 1,
                     overflow = TextOverflow.Ellipsis
                 )
+                if (dateLabel != null) {
+                    Text(
+                        text = dateLabel,
+                        style = MaterialTheme.typography.labelSmall,
+                        color = MaterialTheme.colorScheme.primary,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis,
+                        modifier = Modifier
+                            .padding(top = 2.dp)
+                            .testTag("library_row_date_${module.id}")
+                    )
+                }
             }
 
             Box {
@@ -1040,5 +1312,151 @@ private fun LibraryModuleMd3Row(
                 }
             }
         }
+    }
+}
+
+
+/** Содержимое строки-заголовка папки: название, число модулей, «изменить состав» и «свернуть/развернуть». */
+@Composable
+private fun RowScope.FolderHeaderRowContent(
+    name: String,
+    count: Int,
+    isExpanded: Boolean,
+    onManage: () -> Unit,
+    onToggle: () -> Unit,
+    tagSuffix: String = ""
+) {
+    Row(
+        modifier = Modifier.weight(1f),
+        verticalAlignment = Alignment.CenterVertically,
+        horizontalArrangement = Arrangement.spacedBy(8.dp)
+    ) {
+        Text(
+            text = name,
+            style = MaterialTheme.typography.titleMedium,
+            fontWeight = FontWeight.Bold,
+            color = MaterialTheme.colorScheme.onBackground,
+            maxLines = 1,
+            overflow = TextOverflow.Ellipsis
+        )
+        Surface(
+            shape = RoundedCornerShape(8.dp),
+            color = MaterialTheme.colorScheme.surfaceContainerHigh
+        ) {
+            Text(
+                text = "$count",
+                style = MaterialTheme.typography.labelSmall,
+                fontWeight = FontWeight.SemiBold,
+                color = MaterialTheme.colorScheme.onSurfaceVariant,
+                modifier = Modifier.padding(horizontal = 7.dp, vertical = 2.dp)
+            )
+        }
+    }
+
+    IconButton(
+        onClick = onManage,
+        modifier = Modifier
+            .size(36.dp)
+            .testTag("manage_folder_$name$tagSuffix")
+    ) {
+        Icon(
+            imageVector = Icons.Default.Edit,
+            contentDescription = "Изменить состав папки",
+            tint = MaterialTheme.colorScheme.primary,
+            modifier = Modifier.size(18.dp)
+        )
+    }
+
+    Spacer(modifier = Modifier.width(2.dp))
+
+    IconButton(
+        onClick = onToggle,
+        modifier = Modifier
+            .size(36.dp)
+            .testTag("toggle_folder_$name$tagSuffix")
+    ) {
+        Icon(
+            imageVector = if (isExpanded) Icons.Default.KeyboardArrowUp else Icons.Default.KeyboardArrowDown,
+            contentDescription = if (isExpanded) "Свернуть" else "Развернуть",
+            tint = MaterialTheme.colorScheme.onSurfaceVariant,
+            modifier = Modifier.size(22.dp)
+        )
+    }
+}
+
+/**
+ * Строка слоя сортировки. Переносимая следует за пальцем ([dragTop] − [restTop]); остальные плавно
+ * «расступаются»: при смене места стартуют со старой позиции и едут на новую.
+ */
+@Composable
+private fun ReorderFolderRow(
+    name: String,
+    count: Int,
+    isDragged: Boolean,
+    dragging: Boolean,
+    ready: Boolean,
+    settling: Boolean,
+    slot: Float,
+    restTop: () -> Float,
+    dragTop: () -> Float,
+    onHeight: (Int) -> Unit
+) {
+    val shift = remember { Animatable(0f) }
+    var lastSlot by remember { mutableFloatStateOf(slot) }
+    var lastReady by remember { mutableStateOf(ready) }
+    // «Подъём» строки при захвате и «посадка» при отпускании — плавно, а не скачком.
+    val lift by animateFloatAsState(
+        targetValue = if (isDragged && !settling) 1f else 0f,
+        animationSpec = tween(120),
+        label = "folder_lift"
+    )
+    LaunchedEffect(slot, ready) {
+        val delta = lastSlot - slot
+        val animateShift = ready && lastReady && dragging && !isDragged && delta != 0f
+        lastSlot = slot
+        lastReady = ready
+        if (animateShift) {
+            // Начинаем с ТЕКУЩЕГО смещения (а не с нуля), иначе при быстрых перестановках строка дёргается;
+            // пружина без отскока подхватывает скорость предыдущего движения.
+            shift.snapTo(shift.value + delta)
+            shift.animateTo(0f, spring(dampingRatio = Spring.DampingRatioNoBouncy, stiffness = Spring.StiffnessMediumLow))
+        } else {
+            shift.snapTo(0f)
+        }
+    }
+    Row(
+        modifier = Modifier
+            .fillMaxWidth()
+            .onSizeChanged { onHeight(it.height) }
+            .zIndex(if (isDragged) 1f else 0f)
+            .graphicsLayer {
+                if (isDragged) {
+                    translationY = dragTop() - restTop()
+                    val scale = 1f + 0.02f * lift
+                    scaleX = scale
+                    scaleY = scale
+                    shadowElevation = 12.dp.toPx() * lift
+                    shape = RoundedCornerShape(14.dp)
+                    clip = true
+                } else {
+                    translationY = shift.value
+                }
+            }
+            .background(
+                if (isDragged) MaterialTheme.colorScheme.surfaceContainerHigh
+                else Color.Transparent
+            )
+            .padding(horizontal = 16.dp, vertical = 4.dp)
+            .testTag("folder_reorder_row_$name"),
+        verticalAlignment = Alignment.CenterVertically
+    ) {
+        FolderHeaderRowContent(
+            name = name,
+            count = count,
+            isExpanded = false,
+            onManage = {},
+            onToggle = {},
+            tagSuffix = "_reorder"
+        )
     }
 }

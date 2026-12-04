@@ -112,7 +112,9 @@ data class AiProfile(
     val name: String,
     val provider: AiProvider,
     val apiKey: String = "",
-    val modelId: String = provider.defaultModel
+    val modelId: String = provider.defaultModel,
+    /** Список моделей, загруженный с сервера провайдера для этого профиля (хранится в данных приложения). */
+    val fetchedModels: List<String> = emptyList()
 )
 
 enum class LearnStudyGoal {
@@ -122,10 +124,13 @@ enum class LearnStudyGoal {
 
 enum class AnkiGrade(val quality: Int) {
     AGAIN(0), // Снова (< 1 мин, повтор в текущем и следующем блоке)
-    HARD(3),  // Трудно
-    GOOD(4),  // Хорошо
-    EASY(5)   // Легко
+    HARD(3),
+    GOOD(4),
+    EASY(5)
 }
+
+/** Подпись стороны карточки, на которой текст заменён картинкой. */
+const val IMAGE_SIDE_LABEL = "🖼 Картинка"
 
 data class Flashcard(
     val id: String,
@@ -140,13 +145,53 @@ data class Flashcard(
     val needsReview: Boolean = false,
     val isStarred: Boolean = false,
     val lastStudiedTimestamp: Long = 0L,
-    // Anki SM-2 Spaced Repetition parameters
     val easeFactor: Float = 2.5f,
     val intervalDays: Int = 0,
     val repetitions: Int = 0,
     val lapses: Int = 0,
-    val nextReviewTimestamp: Long = 0L
+    val nextReviewTimestamp: Long = 0L,
+    /**
+     * Относительный путь к картинке карточки внутри папки приложения, например `card_images/<uuid>.jpg`.
+     * Сами файлы лежат в одной папке (см. CardImageStore); null — у карточки нет картинки.
+     */
+    val imagePath: String? = null,
+    /** На какой стороне показывать картинку: false — на лицевой (вместе с термином), true — на обратной. */
+    val imageOnBack: Boolean = false
 ) {
+    /**
+     * Ключ карточки в сессии, где смешаны модули: id в разных модулях может совпасть (короткие id встроенных
+     * модулей, ручные правки, восстановленные копии), поэтому сравнивать карточки сессии нужно по паре «модуль + id».
+     */
+    val sessionKey: String
+        get() = "$moduleId\u0000$id"
+
+    val hasImage: Boolean
+        get() = !imagePath.isNullOrBlank()
+
+    /** Картинка стоит на лицевой стороне и может заменять термин. */
+    val imageReplacesTerm: Boolean
+        get() = hasImage && !imageOnBack
+
+    /** Картинка стоит на обратной стороне и может заменять определение. */
+    val imageReplacesDefinition: Boolean
+        get() = hasImage && imageOnBack
+
+    /**
+     * Карточка заполнена: термин и определение вписаны, либо сторону заменяет картинка
+     * (картинка на лицевой стороне — можно не вписывать термин, на обратной — определение).
+     */
+    val isFilled: Boolean
+        get() = (term.isNotBlank() || imageReplacesTerm) &&
+            (definition.isNotBlank() || imageReplacesDefinition)
+
+    /** Термин как строка для списков, тестов и вариантов ответа: если он заменён картинкой — подпись-заменитель. */
+    val termText: String
+        get() = term.ifBlank { if (hasImage) IMAGE_SIDE_LABEL else "" }
+
+    /** Определение как строка для списков, тестов и вариантов ответа (см. [termText]). */
+    val definitionText: String
+        get() = definition.ifBlank { if (hasImage) IMAGE_SIDE_LABEL else "" }
+
     val status: CardMasteryStatus
         get() = when {
             masteryScore >= 2 || isMastered -> CardMasteryStatus.MASTERED
@@ -154,6 +199,12 @@ data class Flashcard(
             else -> CardMasteryStatus.NOT_STUDIED
         }
 }
+
+/** Изменение картинки карточки при редактировании: path == null — убрать картинку. */
+data class CardImageUpdate(
+    val path: String?,
+    val onBack: Boolean = false
+)
 
 data class StudyModule(
     val id: String,
@@ -166,11 +217,29 @@ data class StudyModule(
     val cards: List<Flashcard>,
     val createdTimestamp: Long = System.currentTimeMillis(),
     val lastStudiedTimestamp: Long = 0L,
-    val isBookmarked: Boolean = false
+    val isBookmarked: Boolean = false,
+    val lastOpenedTimestamp: Long = 0L,
+    /**
+     * Момент последнего изменения СОДЕРЖИМОГО модуля (название, описание, карточки).
+     * Прогресс изучения и перенос между папками сюда не входят.
+     */
+    val lastModifiedTimestamp: Long = createdTimestamp
 ) {
+    /**
+     * Момент последнего реального использования модуля: открытие пользователем
+     * либо последнее изучение любой из карточек (для тех, у кого история открытий ещё пуста).
+     * Создание/импорт модуля сюда НЕ входит.
+     */
+    val lastActivityTimestamp: Long
+        get() = maxOf(lastOpenedTimestamp, cards.maxOfOrNull { it.lastStudiedTimestamp } ?: 0L)
+
     val notStudiedCount: Int = cards.count { it.status == CardMasteryStatus.NOT_STUDIED }
     val learningCount: Int = cards.count { it.status == CardMasteryStatus.LEARNING }
     val masteredCount: Int = cards.count { it.status == CardMasteryStatus.MASTERED }
+    /**
+     * Устаревший показатель «в процессе изучения» (флаг needsReview или статус LEARNING). Он не зависит от времени
+     * и НЕ означает «срок повторения наступил». Для очереди повторений используйте ReviewSnapshot / ReviewQueue.
+     */
     val needsReviewCount: Int = cards.count { it.needsReview || it.status == CardMasteryStatus.LEARNING }
     val starredCount: Int = cards.count { it.isStarred }
     val completionPercent: Int = if (cards.isEmpty()) 0 else {
@@ -194,7 +263,9 @@ data class DatabaseRestoreResult(
     val learningCards: Int,
     val needsReviewCards: Int,
     val starredCards: Int,
-    val foldersCount: Int
+    val foldersCount: Int,
+    /** Сколько карточек сейчас просрочено по расписанию SM-2 (срок повторения наступил). */
+    val dueCards: Int = 0
 )
 
 data class UserStudyStats(
@@ -221,16 +292,52 @@ data class ChatAttachment(
     val sizeBytes: Long = 0L
 )
 
+/** Статус одного шага (вызова инструмента) в работе агента. */
+enum class AgentStepStatus {
+    RUNNING,
+    DONE,
+    ERROR,
+    AWAITING_APPROVAL,
+    DENIED
+}
+
+/** Один шаг агента, показываемый пользователю в ленте действий. */
+data class AgentStep(
+    val id: String,
+    val tool: String,
+    val title: String,
+    val status: AgentStepStatus,
+    val detail: String? = null
+)
+
+/** Запрос подтверждения опасного действия (удаление модулей, массовое удаление карточек). */
+data class AgentApproval(
+    val id: String,
+    val title: String,
+    val details: List<String> = emptyList()
+)
+
+/** Модуль, который агент создал или изменил (для кнопок «Открыть»). */
+data class TouchedModule(
+    val id: String,
+    val title: String
+)
+
 data class ChatMessage(
     val id: String,
     val text: String,
     val isUser: Boolean,
     val timestamp: Long = System.currentTimeMillis(),
     val isGenerating: Boolean = false,
-    val suggestedCards: List<Pair<String, String>> = emptyList(),
-    val createdModuleId: String? = null,
-    val createdModuleTitle: String? = null,
-    val attachments: List<ChatAttachment> = emptyList()
+    val attachments: List<ChatAttachment> = emptyList(),
+    // Поля агента (только для сообщений ассистента)
+    val steps: List<AgentStep> = emptyList(),
+    val approval: AgentApproval? = null,
+    val touchedModules: List<TouchedModule> = emptyList(),
+    val canUndo: Boolean = false,
+    val isUndone: Boolean = false,
+    /** Номер текущей попытки запроса к ИИ после серверного сбоя (2, 3, …); 0 — повторов нет. */
+    val retryAttempt: Int = 0
 )
 
 data class MagicNotesResult(

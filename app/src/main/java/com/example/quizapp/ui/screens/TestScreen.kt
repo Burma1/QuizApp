@@ -55,6 +55,7 @@ import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
 import com.example.quizapp.data.locale.LocalStrings
+import com.example.quizapp.ui.components.CardImage
 import com.example.quizapp.data.model.Flashcard
 import com.example.quizapp.data.model.StudyModule
 import com.example.ui.theme.StatusMasteredDark
@@ -91,26 +92,26 @@ fun TestScreen(
             val showCorrectDef = idx % 3 != 0
             val otherIdx = (idx + 1) % allCards.size
             val otherDef = if (allCards.size > 1 && allCards[otherIdx].id != card.id) {
-                allCards[otherIdx].definition
+                allCards[otherIdx].definitionText
             } else {
-                allCards.firstOrNull { it.id != card.id }?.definition ?: card.definition
+                allCards.firstOrNull { it.id != card.id }?.definitionText ?: card.definitionText
             }
-            val displayedDef = if (showCorrectDef) card.definition else otherDef
+            val displayedDef = if (showCorrectDef) card.definitionText else otherDef
 
             val wrongDefs = mutableSetOf<String>()
             if (allCards.size <= 4) {
-                allCards.filter { it.id != card.id }.forEach { wrongDefs.add(it.definition) }
+                allCards.filter { it.id != card.id && it.definitionText.isNotBlank() }.forEach { wrongDefs.add(it.definitionText) }
             } else {
                 var attempts = 0
                 while (wrongDefs.size < 3 && attempts < 20) {
                     val candidate = allCards[kotlin.random.Random.nextInt(allCards.size)]
-                    if (candidate.id != card.id && candidate.definition != card.definition) {
-                        wrongDefs.add(candidate.definition)
+                    if (candidate.id != card.id && candidate.definitionText != card.definitionText && candidate.definitionText.isNotBlank()) {
+                        wrongDefs.add(candidate.definitionText)
                     }
                     attempts++
                 }
             }
-            val mcOpts = (wrongDefs.toList() + card.definition).shuffled()
+            val mcOpts = (wrongDefs.toList() + card.definitionText).shuffled()
 
             TestQuestion(
                 card = card,
@@ -129,7 +130,7 @@ fun TestScreen(
             if (q.isTrueFalse) {
                 (ans == "TRUE" && q.correctBool) || (ans == "FALSE" && !q.correctBool)
             } else {
-                ans == q.card.definition
+                ans == q.card.definitionText
             }
         }
     } else 0
@@ -141,7 +142,7 @@ fun TestScreen(
             val isCorrect = if (q.isTrueFalse) {
                 (currentAns == "TRUE" && q.correctBool) || (currentAns == "FALSE" && !q.correctBool)
             } else {
-                currentAns == q.card.definition
+                currentAns == q.card.definitionText
             }
             Triple(idx, q, isCorrect)
         }.filter { !it.third }
@@ -248,7 +249,6 @@ fun TestScreen(
                     }
                 }
 
-                // Dedicated section: Cards with incorrect answers right below the result card
                 if (wrongQuestions.isNotEmpty()) {
                     item(key = "wrong_answers_banner") {
                         Card(
@@ -292,7 +292,7 @@ fun TestScreen(
                         val correctAnsText = if (q.isTrueFalse) {
                             if (q.correctBool) s.trueLabel else s.falseLabel
                         } else {
-                            q.card.definition
+                            q.card.definitionText
                         }
                         Card(
                             modifier = Modifier.fillMaxWidth(),
@@ -331,7 +331,7 @@ fun TestScreen(
                                 }
 
                                 Text(
-                                    text = q.card.term,
+                                    text = q.card.termText,
                                     style = MaterialTheme.typography.titleMedium,
                                     fontWeight = FontWeight.Bold,
                                     color = MaterialTheme.colorScheme.onSurface
@@ -445,7 +445,7 @@ fun TestScreen(
                 val isCorrect = if (q.isTrueFalse) {
                     (currentAns == "TRUE" && q.correctBool) || (currentAns == "FALSE" && !q.correctBool)
                 } else {
-                    currentAns == q.card.definition
+                    currentAns == q.card.definitionText
                 }
 
                 Card(
@@ -495,11 +495,22 @@ fun TestScreen(
                         }
 
                         Text(
-                            text = q.card.term,
+                            text = q.card.termText,
                             style = MaterialTheme.typography.titleMedium,
                             fontWeight = FontWeight.Bold,
                             color = MaterialTheme.colorScheme.onSurface
                         )
+
+                        if (q.card.hasImage) {
+                            CardImage(
+                                imagePath = q.card.imagePath,
+                                contentDescription = q.card.term,
+                                allowFullscreen = true,
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .height(180.dp)
+                            )
+                        }
 
                         if (q.isTrueFalse) {
                             Surface(
@@ -591,7 +602,7 @@ fun TestScreen(
                                     val correct = if (q.isTrueFalse) {
                                         (ans == "TRUE" && q.correctBool) || (ans == "FALSE" && !q.correctBool)
                                     } else {
-                                        ans == q.card.definition
+                                        ans == q.card.definitionText
                                     }
                                     onUpdateMastery(q.card.id, correct)
                                 }

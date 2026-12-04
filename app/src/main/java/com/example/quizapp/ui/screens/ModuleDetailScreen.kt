@@ -1,6 +1,13 @@
 package com.example.quizapp.ui.screens
 
 import android.speech.tts.TextToSpeech
+import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.verticalScroll
+import com.example.quizapp.data.model.CardImageUpdate
+import com.example.quizapp.ui.components.CardImage
+import com.example.quizapp.ui.components.CardImageEditor
+import com.example.quizapp.ui.components.CardImagePreviewDialog
+import com.example.quizapp.ui.components.rememberCardImageFile
 import androidx.compose.animation.core.FastOutSlowInEasing
 import androidx.compose.animation.core.animateFloatAsState
 import androidx.compose.animation.core.tween
@@ -83,6 +90,7 @@ import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
+import com.example.quizapp.data.algorithm.ModuleReviewStats
 import com.example.quizapp.data.locale.LocalStrings
 import com.example.quizapp.data.model.CardMasteryStatus
 import com.example.quizapp.data.model.Flashcard
@@ -102,13 +110,18 @@ fun ModuleDetailScreen(
     onOpenExport: () -> Unit = {},
     onToggleStar: (String) -> Unit = {},
     onDeleteModule: () -> Unit = {},
-    onAddCard: (term: String, definition: String, example: String?) -> Unit = { _, _, _ -> },
-    onUpdateCard: (cardId: String, term: String, definition: String, example: String?) -> Unit = { _, _, _, _ -> },
+    onAddCard: (term: String, definition: String, example: String?, image: CardImageUpdate) -> Unit = { _, _, _, _ -> },
+    onUpdateCard: (cardId: String, term: String, definition: String, example: String?, image: CardImageUpdate) -> Unit =
+        { _, _, _, _, _ -> },
     onDeleteCard: (cardId: String) -> Unit = {},
     onUpdateModuleInfo: (title: String, description: String, category: String) -> Unit = { _, _, _ -> },
     recentTtsLanguages: List<String> = emptyList(),
     onAddRecentTtsLanguage: (String) -> Unit = {},
-    onClearRecentTtsLanguages: () -> Unit = {}
+    onClearRecentTtsLanguages: () -> Unit = {},
+    /** Разбивка карточек модуля по категориям расписания (новые / изучаются / к повторению / ждут срока). */
+    reviewStats: ModuleReviewStats = ModuleReviewStats(),
+    /** Повторить только карточки этого модуля, у которых наступил срок; null — кнопки нет. */
+    onStartReview: (() -> Unit)? = null
 ) {
     val s = LocalStrings.current
     val context = LocalContext.current
@@ -119,7 +132,6 @@ fun ModuleDetailScreen(
     var selectedFilter by remember { mutableIntStateOf(0) }
     var sortByStatus by remember { mutableStateOf(false) }
 
-    // Dialog states
     var showAddTermDialog by remember { mutableStateOf(false) }
     var editingCard by remember { mutableStateOf<Flashcard?>(null) }
     var showEditModuleDialog by remember { mutableStateOf(false) }
@@ -159,6 +171,14 @@ fun ModuleDetailScreen(
 
     val unmasteredCards = remember(module.cards) {
         module.cards.filter { it.status != CardMasteryStatus.MASTERED }
+    }
+    val unmasteredCardIds = remember(unmasteredCards) { unmasteredCards.map { it.id }.toSet() }
+    // Карточки с наступившим сроком: нужны, чтобы не показывать две кнопки с одним и тем же набором.
+    val dueCardIds = remember(module.cards, reviewStats) {
+        com.example.quizapp.data.algorithm.ReviewQueue
+            .dueCardsOf(module, System.currentTimeMillis())
+            .map { it.id }
+            .toSet()
     }
 
     Scaffold(
@@ -213,7 +233,6 @@ fun ModuleDetailScreen(
             contentPadding = PaddingValues(horizontal = 16.dp, vertical = 8.dp),
             verticalArrangement = Arrangement.spacedBy(16.dp)
         ) {
-            // 1. Top Flashcard Preview Carousel (MD3 themed)
             if (previewCards.isNotEmpty()) {
                 item {
                     Column(
@@ -305,7 +324,6 @@ fun ModuleDetailScreen(
                             }
                         }
 
-                        // Pager Dots
                         Row(
                             horizontalArrangement = Arrangement.spacedBy(6.dp),
                             verticalAlignment = Alignment.CenterVertically
@@ -327,7 +345,6 @@ fun ModuleDetailScreen(
                 }
             }
 
-            // 2. Module Title & Author Info
             item {
                 Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
                     Row(
@@ -432,7 +449,6 @@ fun ModuleDetailScreen(
                 }
             }
 
-            // 3. Educational Study Modes ONLY
             item {
                 Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
                     StudyModeMd3Row(
@@ -547,7 +563,6 @@ fun ModuleDetailScreen(
                 }
             }
 
-            // 4. "Ваш прогресс" Section
             item {
                 Column(
                     modifier = Modifier
@@ -615,30 +630,60 @@ fun ModuleDetailScreen(
                         testTag = "progress_row_mastered"
                     )
 
-                    if (unmasteredCards.isNotEmpty() && (module.learningCount > 0 || module.needsReviewCount > 0)) {
-                        Button(
-                            onClick = { onOpenLearn(unmasteredCards) },
+                    if (reviewStats.total > 0) {
+                        // Категории взаимоисключающие: карточка не может быть одновременно «новой» и «к повторению».
+                        Surface(
                             shape = RoundedCornerShape(16.dp),
+                            color = MaterialTheme.colorScheme.surfaceContainerLow,
                             modifier = Modifier
                                 .fillMaxWidth()
-                                .testTag("study_unlearned_button")
+                                .testTag("module_review_categories")
                         ) {
-                            Icon(
-                                imageVector = Icons.Default.Refresh,
-                                contentDescription = null,
-                                modifier = Modifier.size(18.dp)
-                            )
-                            Spacer(modifier = Modifier.width(8.dp))
-                            Text(
-                                text = "${s.studyUnlearnedBtn} (${unmasteredCards.size})",
-                                fontWeight = FontWeight.Bold
-                            )
+                            Row(
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .padding(vertical = 12.dp, horizontal = 8.dp),
+                                horizontalArrangement = Arrangement.SpaceEvenly
+                            ) {
+                                ReviewCategoryStat(s.categoryNewLabel, reviewStats.newCount, MaterialTheme.colorScheme.outline, "category_new")
+                                ReviewCategoryStat(s.categoryLearningLabel, reviewStats.learningCount, StatusLearningDark, "category_learning")
+                                ReviewCategoryStat(s.categoryDueLabel, reviewStats.dueCount, MaterialTheme.colorScheme.tertiary, "category_due")
+                                ReviewCategoryStat(s.categoryWaitingLabel, reviewStats.waitingCount, StatusMasteredDark, "category_waiting")
+                            }
                         }
+                    }
+
+                    // Две кнопки с разным смыслом, поэтому у каждой своё название и пояснение:
+                    //  • «по расписанию» — только карточки, у которых пришёл срок (интервальные повторения);
+                    //  • «неусвоенные» — все ещё не закреплённые карточки, когда хочется позаниматься вне расписания.
+                    // Если обе кнопки запускают один и тот же набор карточек, показываем только первую.
+                    val showDueButton = reviewStats.dueCount > 0 && onStartReview != null
+                    val showUnlearnedButton = unmasteredCards.isNotEmpty() &&
+                        (module.learningCount > 0 || module.needsReviewCount > 0) &&
+                        !(showDueButton && dueCardIds == unmasteredCardIds)
+
+                    if (showDueButton) {
+                        ReviewActionButton(
+                            title = "${s.reviewModuleBtn} (${reviewStats.dueCount})",
+                            hint = s.reviewModuleHint,
+                            filled = true,
+                            onClick = { onStartReview?.invoke() },
+                            testTag = "start_module_review_button"
+                        )
+                    }
+
+                    if (showUnlearnedButton) {
+                        ReviewActionButton(
+                            title = "${s.practiceUnlearnedBtn} (${unmasteredCards.size})",
+                            hint = s.practiceUnlearnedHint,
+                            filled = !showDueButton,
+                            onClick = { onOpenLearn(unmasteredCards) },
+                            testTag = "study_unlearned_button"
+                        )
                     }
                 }
             }
 
-            // 5. "Термины" Header + Prominent Add Term Button + Filter Chips + Sort
             item {
                 Column(
                     modifier = Modifier
@@ -678,7 +723,6 @@ fun ModuleDetailScreen(
                         }
                     }
 
-                    // Prominent button to add a new term directly in this module
                     FilledTonalButton(
                         onClick = { showAddTermDialog = true },
                         shape = RoundedCornerShape(14.dp),
@@ -726,7 +770,6 @@ fun ModuleDetailScreen(
                 }
             }
 
-            // 6. Terms Cards List
             if (filteredCards.isEmpty()) {
                 item {
                     OutlinedCard(
@@ -751,7 +794,7 @@ fun ModuleDetailScreen(
                 }
             } else {
                 items(filteredCards, key = { it.id }) { card ->
-                    val fullPhrase = "${card.term} — ${card.definition}"
+                    val fullPhrase = listOf(card.term, card.definition).filter { it.isNotBlank() }.joinToString(" — ")
                     TermItemMd3Card(
                         card = card,
                         onSpeak = {
@@ -775,31 +818,33 @@ fun ModuleDetailScreen(
         }
     }
 
-    // Add Term Dialog
     if (showAddTermDialog) {
         TermEditorDialog(
             title = "Новый термин",
             initialTerm = "",
             initialDefinition = "",
             initialExample = "",
+            initialImagePath = null,
+            initialImageOnBack = false,
             onDismiss = { showAddTermDialog = false },
-            onSave = { term, def, ex ->
-                onAddCard(term, def, ex)
+            onSave = { term, def, ex, image ->
+                onAddCard(term, def, ex, image)
                 showAddTermDialog = false
             }
         )
     }
 
-    // Edit Existing Term Dialog
     editingCard?.let { cardToEdit ->
         TermEditorDialog(
             title = "Редактировать термин",
             initialTerm = cardToEdit.term,
             initialDefinition = cardToEdit.definition,
             initialExample = cardToEdit.exampleSentence.orEmpty(),
+            initialImagePath = cardToEdit.imagePath,
+            initialImageOnBack = cardToEdit.imageOnBack,
             onDismiss = { editingCard = null },
-            onSave = { term, def, ex ->
-                onUpdateCard(cardToEdit.id, term, def, ex)
+            onSave = { term, def, ex, image ->
+                onUpdateCard(cardToEdit.id, term, def, ex, image)
                 editingCard = null
             },
             onDelete = {
@@ -809,7 +854,6 @@ fun ModuleDetailScreen(
         )
     }
 
-    // Edit Module Info Dialog
     if (showEditModuleDialog) {
         ModuleInfoEditorDialog(
             initialTitle = module.title,
@@ -850,23 +894,35 @@ private fun TermEditorDialog(
     initialTerm: String,
     initialDefinition: String,
     initialExample: String,
+    initialImagePath: String?,
+    initialImageOnBack: Boolean,
     onDismiss: () -> Unit,
-    onSave: (term: String, definition: String, example: String?) -> Unit,
+    onSave: (term: String, definition: String, example: String?, image: CardImageUpdate) -> Unit,
     onDelete: (() -> Unit)? = null
 ) {
     var termText by remember(initialTerm) { mutableStateOf(initialTerm) }
     var defText by remember(initialDefinition) { mutableStateOf(initialDefinition) }
     var exampleText by remember(initialExample) { mutableStateOf(initialExample) }
+    var imagePath by remember(initialImagePath) { mutableStateOf(initialImagePath) }
+    var imageOnBack by remember(initialImageOnBack) { mutableStateOf(initialImageOnBack) }
+    var imageBusy by remember { mutableStateOf(false) }
+    val imageFile = rememberCardImageFile(imagePath)
+    // Картинка на лицевой стороне заменяет термин, на обратной — определение: тогда это поле можно не заполнять.
+    val imageReplacesTerm = imageFile != null && !imageOnBack
+    val imageReplacesDefinition = imageFile != null && imageOnBack
 
     AlertDialog(
         onDismissRequest = onDismiss,
         title = { Text(text = title, fontWeight = FontWeight.Bold) },
         text = {
-            Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
+            Column(
+                modifier = Modifier.verticalScroll(rememberScrollState()),
+                verticalArrangement = Arrangement.spacedBy(10.dp)
+            ) {
                 OutlinedTextField(
                     value = termText,
                     onValueChange = { termText = it },
-                    label = { Text("Термин") },
+                    label = { Text(if (imageReplacesTerm) "Термин (можно не вписывать)" else "Термин") },
                     placeholder = { Text("Например: Photosynthesis") },
                     singleLine = false,
                     maxLines = 3,
@@ -877,7 +933,7 @@ private fun TermEditorDialog(
                 OutlinedTextField(
                     value = defText,
                     onValueChange = { defText = it },
-                    label = { Text("Определение / перевод") },
+                    label = { Text(if (imageReplacesDefinition) "Определение / перевод (можно не вписывать)" else "Определение / перевод") },
                     placeholder = { Text("Например: Процесс образования органики на свету") },
                     singleLine = false,
                     maxLines = 4,
@@ -895,12 +951,31 @@ private fun TermEditorDialog(
                         .fillMaxWidth()
                         .testTag("dialog_example_input")
                 )
+                CardImageEditor(
+                    imagePath = imagePath,
+                    imageOnBack = imageOnBack,
+                    contentDescription = termText,
+                    onChange = { path, onBack ->
+                        imagePath = path
+                        imageOnBack = onBack
+                    },
+                    onBusyChange = { imageBusy = it }
+                )
             }
         },
         confirmButton = {
             Button(
-                onClick = { onSave(termText, defText, exampleText.ifBlank { null }) },
-                enabled = termText.isNotBlank() && defText.isNotBlank(),
+                onClick = {
+                    val finalPath = if (imageFile != null) imagePath else null
+                    onSave(
+                        termText,
+                        defText,
+                        exampleText.ifBlank { null },
+                        CardImageUpdate(path = finalPath, onBack = finalPath != null && imageOnBack)
+                    )
+                },
+                enabled = (termText.isNotBlank() || imageReplacesTerm) &&
+                    (defText.isNotBlank() || imageReplacesDefinition) && !imageBusy,
                 modifier = Modifier.testTag("dialog_save_term_button")
             ) {
                 Text("Сохранить", fontWeight = FontWeight.Bold)
@@ -1111,6 +1186,15 @@ private fun TermItemMd3Card(
     onEdit: () -> Unit
 ) {
     val s = LocalStrings.current
+    val hasThumbnail = rememberCardImageFile(card.imagePath) != null
+    var showPreview by remember(card.id) { mutableStateOf(false) }
+    if (showPreview) {
+        CardImagePreviewDialog(
+            imagePath = card.imagePath,
+            contentDescription = card.term,
+            onDismiss = { showPreview = false }
+        )
+    }
     val (statusLabel, statusColor) = when (card.status) {
         CardMasteryStatus.MASTERED -> s.masteredLabel to StatusMasteredDark
         CardMasteryStatus.LEARNING -> s.learningLabel to StatusLearningDark
@@ -1141,22 +1225,37 @@ private fun TermItemMd3Card(
                 horizontalArrangement = Arrangement.SpaceBetween,
                 verticalAlignment = Alignment.Top
             ) {
-                Column(
+                Row(
                     modifier = Modifier.weight(1f),
-                    verticalArrangement = Arrangement.spacedBy(4.dp)
+                    horizontalArrangement = Arrangement.spacedBy(12.dp),
+                    verticalAlignment = Alignment.Top
                 ) {
-                    Text(
-                        text = card.term,
-                        style = MaterialTheme.typography.titleMedium,
-                        fontWeight = FontWeight.SemiBold,
-                        color = MaterialTheme.colorScheme.onSurface
-                    )
-                    Text(
-                        text = card.definition,
-                        style = MaterialTheme.typography.bodyLarge,
-                        fontWeight = FontWeight.Medium,
-                        color = MaterialTheme.colorScheme.onSurfaceVariant
-                    )
+                    if (hasThumbnail) {
+                        CardImage(
+                            imagePath = card.imagePath,
+                            contentDescription = card.term,
+                            cornerRadius = 12.dp,
+                            onClick = { showPreview = true },
+                            modifier = Modifier.size(72.dp)
+                        )
+                    }
+                    Column(
+                        modifier = Modifier.weight(1f),
+                        verticalArrangement = Arrangement.spacedBy(4.dp)
+                    ) {
+                        Text(
+                            text = card.termText,
+                            style = MaterialTheme.typography.titleMedium,
+                            fontWeight = FontWeight.SemiBold,
+                            color = MaterialTheme.colorScheme.onSurface
+                        )
+                        Text(
+                            text = card.definitionText,
+                            style = MaterialTheme.typography.bodyLarge,
+                            fontWeight = FontWeight.Medium,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant
+                        )
+                    }
                 }
 
                 Row(
@@ -1225,5 +1324,82 @@ private fun TermItemMd3Card(
                 }
             }
         }
+    }
+}
+
+@Composable
+private fun ReviewCategoryStat(label: String, count: Int, color: androidx.compose.ui.graphics.Color, testTag: String) {
+    Column(
+        horizontalAlignment = Alignment.CenterHorizontally,
+        modifier = Modifier.testTag(testTag)
+    ) {
+        Text(
+            text = count.toString(),
+            style = MaterialTheme.typography.titleMedium,
+            fontWeight = FontWeight.Bold,
+            color = color
+        )
+        Text(
+            text = label,
+            style = MaterialTheme.typography.labelSmall,
+            color = MaterialTheme.colorScheme.onSurfaceVariant,
+            maxLines = 1,
+            overflow = TextOverflow.Ellipsis
+        )
+    }
+}
+
+
+/** Кнопка действия с названием и поясняющей строкой: заполненная — главное действие, тональная — дополнительное. */
+@Composable
+private fun ReviewActionButton(
+    title: String,
+    hint: String,
+    filled: Boolean,
+    onClick: () -> Unit,
+    testTag: String
+) {
+    val content: @Composable androidx.compose.foundation.layout.RowScope.() -> Unit = {
+        Icon(
+            imageVector = Icons.Default.Refresh,
+            contentDescription = null,
+            modifier = Modifier.size(20.dp)
+        )
+        Spacer(modifier = Modifier.width(12.dp))
+        Column(modifier = Modifier.weight(1f)) {
+            Text(
+                text = title,
+                fontWeight = FontWeight.Bold,
+                maxLines = 1,
+                overflow = TextOverflow.Ellipsis
+            )
+            Text(
+                text = hint,
+                style = MaterialTheme.typography.labelSmall,
+                maxLines = 2,
+                overflow = TextOverflow.Ellipsis
+            )
+        }
+    }
+    if (filled) {
+        Button(
+            onClick = onClick,
+            shape = RoundedCornerShape(16.dp),
+            contentPadding = PaddingValues(horizontal = 16.dp, vertical = 12.dp),
+            modifier = Modifier
+                .fillMaxWidth()
+                .testTag(testTag),
+            content = content
+        )
+    } else {
+        FilledTonalButton(
+            onClick = onClick,
+            shape = RoundedCornerShape(16.dp),
+            contentPadding = PaddingValues(horizontal = 16.dp, vertical = 12.dp),
+            modifier = Modifier
+                .fillMaxWidth()
+                .testTag(testTag),
+            content = content
+        )
     }
 }

@@ -101,7 +101,6 @@ fun PhotoToCardsScreen(
     var errorMessage by remember { mutableStateOf<String?>(null) }
     val extractedCards = remember { mutableStateListOf<Flashcard>() }
 
-    // Zero-permission Android Photo Picker
     val photoPickerLauncher = rememberLauncherForActivityResult(
         contract = ActivityResultContracts.PickVisualMedia()
     ) { uri: Uri? ->
@@ -226,7 +225,6 @@ fun PhotoToCardsScreen(
                 .padding(16.dp),
             verticalArrangement = Arrangement.spacedBy(14.dp)
         ) {
-            // Photo Picker Card
             item {
                 Card(
                     modifier = Modifier
@@ -360,7 +358,6 @@ fun PhotoToCardsScreen(
                 }
             }
 
-            // Module Details Inputs
             if (extractedCards.isNotEmpty()) {
                 item {
                     Card(
@@ -408,7 +405,6 @@ fun PhotoToCardsScreen(
                     }
                 }
 
-                // Extracted cards header
                 item {
                     Row(
                         modifier = Modifier.fillMaxWidth(),
@@ -445,7 +441,6 @@ fun PhotoToCardsScreen(
                     }
                 }
 
-                // Extracted Cards List
                 itemsIndexed(extractedCards) { index, card ->
                     Card(
                         modifier = Modifier.fillMaxWidth(),
@@ -499,7 +494,6 @@ fun PhotoToCardsScreen(
                     }
                 }
 
-                // Save Module CTA Button
                 item {
                     Spacer(modifier = Modifier.height(10.dp))
                     Button(

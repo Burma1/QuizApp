@@ -173,7 +173,6 @@ object SmartTtsHelper {
         "hi" to listOf(Locale.forLanguageTag("hi-IN"), Locale.forLanguageTag("hi"))
     )
 
-    // Unique letters outside basic ASCII Latin / Russian Cyrillic
     private val kazakhSpecificChars = setOf(
         'ә', 'Ә', 'і', 'І', 'ң', 'Ң', 'ғ', 'Ғ',
         'ү', 'Ү', 'ұ', 'Ұ', 'қ', 'Қ', 'ө', 'Ө', 'һ', 'Һ'
@@ -276,7 +275,6 @@ object SmartTtsHelper {
             }
         }
 
-        // 1. Unique non-Latin, non-Cyrillic alphabets
         if (arabicCount > 0 && arabicCount >= cyrillicCount && arabicCount >= latinCount) return arabicLocale
         if (hebrewCount > 0 && hebrewCount >= latinCount && hebrewCount >= cyrillicCount) return hebrewLocale
         if (devanagariCount > 0 && devanagariCount >= latinCount && devanagariCount >= cyrillicCount) return hindiLocale
@@ -284,7 +282,6 @@ object SmartTtsHelper {
         if (kanaCount > 0) return japaneseLocale
         if (cjkCount > 0) return chineseLocale
 
-        // 2. Cyrillic alphabet (Kazakh / Ukrainian only if their unique letters appear; otherwise Russian)
         if (cyrillicCount > 0 && cyrillicCount >= latinCount) {
             return when {
                 kazakhCount > 0 -> kazakhLocale
@@ -293,7 +290,6 @@ object SmartTtsHelper {
             }
         }
 
-        // 3. Latin alphabet: only pick non-English when unique non-English letters appear
         if (latinCount > 0) {
             if (turkishExclusiveCount > 0) return turkishLocale
             if (polishExclusiveCount > 0) return polishLocale
@@ -304,7 +300,6 @@ object SmartTtsHelper {
             if (cCedillaCount > 0 || oCircumflexCount > 0) return frenchLocale
             if (spanishAccentCount > 0) return spanishLocale
 
-            // Pure basic Latin (A-Z, a-z): ALWAYS English
             return englishLocale
         }
 
@@ -577,7 +572,6 @@ object SmartTtsHelper {
             val candidates = candidateLocalesByLang[langKey]
                 ?: listOf(targetLocale, Locale.forLanguageTag(targetLocale.language))
 
-            // 1. Try installed voice matching targetLocale
             val allVoices = runCatching { tts.voices }.getOrNull()
             if (!allVoices.isNullOrEmpty()) {
                 val installedMatchingVoice = allVoices
@@ -603,7 +597,6 @@ object SmartTtsHelper {
                 }
             }
 
-            // 2. Otherwise check regional Locale availability
             for (candidate in candidates) {
                 val avail = runCatching { tts.isLanguageAvailable(candidate) }.getOrDefault(TextToSpeech.LANG_NOT_SUPPORTED)
                 if (avail >= TextToSpeech.LANG_AVAILABLE) {
@@ -614,7 +607,6 @@ object SmartTtsHelper {
                 }
             }
 
-            // 3. Language unavailable in TTS options -> fall back to English (en-US)
             tts.setLanguage(englishLocale)
         } catch (_: Exception) {
             runCatching { tts.setLanguage(englishLocale) }

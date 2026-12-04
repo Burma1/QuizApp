@@ -1,5 +1,6 @@
 package com.example.quizapp.ui.screens
 
+import androidx.activity.compose.BackHandler
 import androidx.compose.foundation.Image
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
@@ -16,7 +17,9 @@ import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.lazy.LazyColumn
+import androidx.compose.foundation.lazy.LazyListState
 import androidx.compose.foundation.lazy.items
+import androidx.compose.foundation.lazy.rememberLazyListState
 import androidx.compose.foundation.pager.HorizontalPager
 import androidx.compose.foundation.pager.rememberPagerState
 import androidx.compose.foundation.shape.CircleShape
@@ -26,7 +29,6 @@ import androidx.compose.material.icons.automirrored.filled.ArrowForward
 import androidx.compose.material.icons.filled.Add
 import androidx.compose.material.icons.filled.CameraAlt
 import androidx.compose.material.icons.filled.CheckCircle
-import androidx.compose.material.icons.filled.Clear
 import androidx.compose.material.icons.filled.DeleteOutline
 import androidx.compose.material.icons.filled.Folder
 import androidx.compose.material.icons.filled.Home
@@ -56,8 +58,6 @@ import androidx.compose.material3.ModalBottomSheet
 import androidx.compose.material3.NavigationBar
 import androidx.compose.material3.NavigationBarItem
 import androidx.compose.material3.OutlinedCard
-import androidx.compose.material3.OutlinedTextField
-import androidx.compose.material3.OutlinedTextFieldDefaults
 import androidx.compose.material3.Scaffold
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
@@ -69,11 +69,11 @@ import androidx.compose.runtime.Composable
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
-import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.res.painterResource
@@ -83,11 +83,30 @@ import androidx.compose.ui.unit.dp
 import com.example.R
 import com.example.quizapp.data.locale.LocalStrings
 import com.example.quizapp.data.model.AppLanguage
+import androidx.compose.foundation.Canvas
+import androidx.compose.ui.geometry.Offset
+import androidx.compose.foundation.pager.PagerState
+import androidx.compose.material3.AlertDialog
+import androidx.compose.foundation.layout.heightIn
+import androidx.compose.foundation.verticalScroll
+import androidx.compose.foundation.rememberScrollState
+import androidx.compose.runtime.LaunchedEffect
 import com.example.quizapp.data.model.CardMasteryStatus
+import com.example.quizapp.data.algorithm.ReviewIntervalFormat
+import androidx.compose.foundation.ExperimentalFoundationApi
+import androidx.compose.foundation.combinedClickable
+import androidx.compose.material.icons.filled.VisibilityOff
+import androidx.compose.ui.platform.LocalHapticFeedback
+import androidx.compose.ui.hapticfeedback.HapticFeedbackType
+import com.example.quizapp.data.algorithm.DueModuleSummary
+import com.example.quizapp.data.algorithm.ReviewSnapshot
 import com.example.quizapp.data.model.StudyModule
 import com.example.quizapp.data.model.UserStudyStats
 
-@OptIn(ExperimentalMaterial3Api::class)
+/**
+ * Главный экран. Поиск — отдельный полноэкранный режим: пока он открыт, главная страница
+ * (список, нижняя панель, кнопка «Создать») скрыта целиком и видно только окно поиска.
+ */
 @Composable
 fun HomeScreen(
     modules: List<StudyModule>,
@@ -101,32 +120,93 @@ fun HomeScreen(
     onOpenAiTutor: () -> Unit,
     onOpenLibrary: (Int) -> Unit = {},
     onOpenSettings: () -> Unit,
-    onDeleteModule: (String) -> Unit
+    onDeleteModule: (String) -> Unit,
+    /** Очередь интервальных повторений по всем модулям (единый источник — репозиторий). */
+    reviewSnapshot: ReviewSnapshot = ReviewSnapshot(),
+    /** Модули, убранные пользователем из повторений (до тех пор, пока он сам их не вернёт). */
+    excludedReviewModuleIds: Set<String> = emptySet(),
+    onExcludeReviewModule: (String) -> Unit = {},
+    onRestoreReviewModule: (String) -> Unit = {},
+    onRestoreAllReviewModules: () -> Unit = {},
+    /** Старт сессии повторения: null — карточки из всех модулей, иначе — из одного модуля. */
+    onStartReview: (String?) -> Unit = {}
+) {
+    var isSearchActive by rememberSaveable { mutableStateOf(false) }
+    var searchQuery by rememberSaveable { mutableStateOf("") }
+    // Состояние прокрутки живёт здесь, чтобы после закрытия поиска главная осталась на том же месте
+    val homeListState = rememberLazyListState()
+
+    if (isSearchActive) {
+        val closeSearch = {
+            isSearchActive = false
+            searchQuery = ""
+        }
+        BackHandler(onBack = closeSearch)
+        HomeSearchScreen(
+            modules = modules,
+            query = searchQuery,
+            onQueryChange = { searchQuery = it },
+            onClose = closeSearch,
+            onOpenModule = onOpenModule
+        )
+    } else {
+        HomeContent(
+            modules = modules,
+            userStats = userStats,
+            activeLanguage = activeLanguage,
+            onSelectLanguage = onSelectLanguage,
+            onOpenModule = onOpenModule,
+            onOpenCreateModule = onOpenCreateModule,
+            onOpenPhotoScanner = onOpenPhotoScanner,
+            onOpenImportExport = onOpenImportExport,
+            onOpenAiTutor = onOpenAiTutor,
+            onOpenLibrary = onOpenLibrary,
+            onOpenSettings = onOpenSettings,
+            onDeleteModule = onDeleteModule,
+            reviewSnapshot = reviewSnapshot,
+            excludedReviewModuleIds = excludedReviewModuleIds,
+            onExcludeReviewModule = onExcludeReviewModule,
+            onRestoreReviewModule = onRestoreReviewModule,
+            onRestoreAllReviewModules = onRestoreAllReviewModules,
+            onStartReview = onStartReview,
+            listState = homeListState,
+            onOpenSearch = { isSearchActive = true }
+        )
+    }
+}
+
+@OptIn(ExperimentalMaterial3Api::class)
+@Composable
+private fun HomeContent(
+    modules: List<StudyModule>,
+    userStats: UserStudyStats,
+    activeLanguage: AppLanguage,
+    onSelectLanguage: (AppLanguage) -> Unit,
+    onOpenModule: (StudyModule) -> Unit,
+    onOpenCreateModule: () -> Unit,
+    onOpenPhotoScanner: () -> Unit,
+    onOpenImportExport: () -> Unit,
+    onOpenAiTutor: () -> Unit,
+    onOpenLibrary: (Int) -> Unit,
+    onOpenSettings: () -> Unit,
+    onDeleteModule: (String) -> Unit,
+    reviewSnapshot: ReviewSnapshot,
+    excludedReviewModuleIds: Set<String>,
+    onExcludeReviewModule: (String) -> Unit,
+    onRestoreReviewModule: (String) -> Unit,
+    onRestoreAllReviewModules: () -> Unit,
+    onStartReview: (String?) -> Unit,
+    listState: LazyListState,
+    onOpenSearch: () -> Unit
 ) {
     val s = LocalStrings.current
-    var searchQuery by remember { mutableStateOf("") }
     var showCreateBottomSheet by remember { mutableStateOf(false) }
 
-    val filteredModules = remember(modules, searchQuery) {
-        val query = searchQuery.trim()
-        if (query.isBlank()) {
-            modules
-        } else {
-            modules.filter { mod ->
-                mod.title.contains(query, ignoreCase = true) ||
-                    mod.description.contains(query, ignoreCase = true) ||
-                    mod.category.contains(query, ignoreCase = true)
-            }
-        }
+    val jumpBackModules = remember(modules) {
+        val withProgress = modules.filter { it.masteredCount > 0 || it.learningCount > 0 || it.needsReviewCount > 0 }
+        (if (withProgress.isNotEmpty()) withProgress else modules).take(5)
     }
 
-    // Modules with actual mastery progress for "Продолжить учебу"
-    val jumpBackModules = remember(filteredModules) {
-        val withProgress = filteredModules.filter { it.masteredCount > 0 || it.learningCount > 0 || it.needsReviewCount > 0 }
-        (if (withProgress.isNotEmpty()) withProgress else filteredModules).take(5)
-    }
-
-    // User-created modules for "Ваши карточки" (max 3 pages)
     val userModules = remember(modules) {
         modules.filter { !it.id.startsWith("seed_") }
     }
@@ -135,16 +215,35 @@ fun HomeScreen(
         userModules.take(3)
     }
 
-    val modulesNeedingReview = remember(modules) {
-        modules.filter { it.needsReviewCount > 0 }
+    // Модули с наступившим сроком повторения приходят готовыми из ReviewSnapshot (без расчётов в UI);
+    // убранные пользователем из повторений в снимок уже не попадают. Листаются страницами по 5 штук.
+    val excludedModules = remember(modules, excludedReviewModuleIds) {
+        modules.filter { it.id in excludedReviewModuleIds }
+    }
+    var showExcludedDialog by remember { mutableStateOf(false) }
+    if (showExcludedDialog) {
+        ExcludedReviewDialog(
+            modules = excludedModules,
+            language = activeLanguage,
+            onRestore = { onRestoreReviewModule(it) },
+            onRestoreAll = {
+                onRestoreAllReviewModules()
+                showExcludedDialog = false
+            },
+            onDismiss = { showExcludedDialog = false }
+        )
+    }
+    // Список опустел (вернули последний модуль) — закрываем окно.
+    LaunchedEffect(excludedModules.isEmpty()) {
+        if (excludedModules.isEmpty()) showExcludedDialog = false
     }
 
-    val reviewPreviewModules = remember(modulesNeedingReview) {
-        modulesNeedingReview.take(2)
-    }
-
-    val recentModules = remember(filteredModules) {
-        filteredModules.take(3)
+    // «Недавние» — по последним открытым/изученным модулям, а не по порядку добавления
+    val recentModules = remember(modules) {
+        modules
+            .filter { it.lastActivityTimestamp > 0L }
+            .sortedByDescending { it.lastActivityTimestamp }
+            .take(3)
     }
 
     Scaffold(
@@ -250,62 +349,48 @@ fun HomeScreen(
         }
     ) { innerPadding ->
         LazyColumn(
+            state = listState,
             modifier = Modifier
                 .fillMaxSize()
                 .padding(innerPadding),
             contentPadding = PaddingValues(bottom = 96.dp),
             verticalArrangement = Arrangement.spacedBy(18.dp)
         ) {
-            // 1. Search Bar
-            item {
-                Box(
+            item(key = "home_search", contentType = "home_search") {
+                Surface(
+                    onClick = onOpenSearch,
+                    shape = RoundedCornerShape(28.dp),
+                    color = MaterialTheme.colorScheme.surfaceContainerHigh,
                     modifier = Modifier
                         .fillMaxWidth()
                         .padding(horizontal = 16.dp, vertical = 2.dp)
+                        .testTag("search_input")
                 ) {
-                    OutlinedTextField(
-                        value = searchQuery,
-                        onValueChange = { searchQuery = it },
-                        placeholder = {
-                            Text(
-                                text = s.searchHint,
-                                style = MaterialTheme.typography.bodyMedium
-                            )
-                        },
-                        leadingIcon = {
-                            Icon(
-                                imageVector = Icons.Default.Search,
-                                contentDescription = null,
-                                tint = MaterialTheme.colorScheme.onSurfaceVariant
-                            )
-                        },
-                        trailingIcon = {
-                            if (searchQuery.isNotEmpty()) {
-                                IconButton(onClick = { searchQuery = "" }) {
-                                    Icon(
-                                        imageVector = Icons.Default.Clear,
-                                        contentDescription = "Clear"
-                                    )
-                                }
-                            }
-                        },
-                        singleLine = true,
-                        shape = RoundedCornerShape(28.dp),
-                        colors = OutlinedTextFieldDefaults.colors(
-                            focusedContainerColor = MaterialTheme.colorScheme.surfaceContainerHigh,
-                            unfocusedContainerColor = MaterialTheme.colorScheme.surfaceContainerHigh,
-                            focusedBorderColor = MaterialTheme.colorScheme.primary,
-                            unfocusedBorderColor = Color.Transparent
-                        ),
+                    Row(
                         modifier = Modifier
                             .fillMaxWidth()
-                            .testTag("search_input")
-                    )
+                            .height(56.dp)
+                            .padding(horizontal = 16.dp),
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(12.dp)
+                    ) {
+                        Icon(
+                            imageVector = Icons.Default.Search,
+                            contentDescription = null,
+                            tint = MaterialTheme.colorScheme.onSurfaceVariant
+                        )
+                        Text(
+                            text = s.searchHint,
+                            style = MaterialTheme.typography.bodyMedium,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant,
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis
+                        )
+                    }
                 }
             }
 
-            // 2. Prominent "Репетитор" Banner Button (Replaced 3-button panel as requested)
-            item {
+            item(key = "home_tutor", contentType = "home_tutor") {
                 Card(
                     onClick = onOpenAiTutor,
                     shape = RoundedCornerShape(20.dp),
@@ -370,9 +455,8 @@ fun HomeScreen(
                 }
             }
 
-            // 3. "Продолжить учебу" (Jump Back In) Carousel
             if (jumpBackModules.isNotEmpty()) {
-                item {
+                item(key = "home_jump_back", contentType = "home_jump_back") {
                     val pagerState = rememberPagerState(pageCount = { jumpBackModules.size })
                     Column(
                         modifier = Modifier.fillMaxWidth(),
@@ -416,108 +500,198 @@ fun HomeScreen(
                         }
 
                         if (jumpBackModules.size > 1) {
-                            Row(
-                                modifier = Modifier.fillMaxWidth(),
-                                horizontalArrangement = Arrangement.Center,
-                                verticalAlignment = Alignment.CenterVertically
-                            ) {
-                                repeat(jumpBackModules.size) { idx ->
-                                    val isSelected = pagerState.currentPage == idx
-                                    Box(
-                                        modifier = Modifier
-                                            .padding(horizontal = 3.dp)
-                                            .size(if (isSelected) 8.dp else 5.dp)
-                                            .clip(CircleShape)
-                                            .background(
-                                                if (isSelected) MaterialTheme.colorScheme.primary
-                                                else MaterialTheme.colorScheme.outlineVariant
-                                            )
-                                    )
-                                }
-                            }
+                            PagerDots(state = pagerState, count = jumpBackModules.size)
                         }
                     }
                 }
             }
 
-            // 4. "Требуют повторения" section
-            if (modulesNeedingReview.isNotEmpty()) {
-                item {
-                    Column(
-                        modifier = Modifier
-                            .fillMaxWidth()
-                            .padding(horizontal = 16.dp),
-                        verticalArrangement = Arrangement.spacedBy(10.dp)
+            item(key = "home_review", contentType = "home_review") {
+                Column(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .padding(horizontal = 16.dp),
+                    verticalArrangement = Arrangement.spacedBy(10.dp)
+                ) {
+                    Row(
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(8.dp)
                     ) {
-                        Row(
-                            verticalAlignment = Alignment.CenterVertically,
-                            horizontalArrangement = Arrangement.spacedBy(8.dp)
+                        Icon(
+                            imageVector = Icons.Default.Refresh,
+                            contentDescription = null,
+                            tint = MaterialTheme.colorScheme.tertiary,
+                            modifier = Modifier.size(18.dp)
+                        )
+                        Text(
+                            text = s.needsReviewTitle,
+                            style = MaterialTheme.typography.titleMedium,
+                            fontWeight = FontWeight.Bold,
+                            color = MaterialTheme.colorScheme.onBackground
+                        )
+                    }
+
+                    if (reviewSnapshot.isEmpty) {
+                        val nextDue = reviewSnapshot.nextDueTimestamp
+                        OutlinedCard(
+                            shape = RoundedCornerShape(16.dp),
+                            colors = CardDefaults.outlinedCardColors(
+                                containerColor = MaterialTheme.colorScheme.surfaceContainerLow
+                            ),
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .testTag("review_empty_state")
                         ) {
-                            Icon(
-                                imageVector = Icons.Default.Refresh,
-                                contentDescription = null,
-                                tint = MaterialTheme.colorScheme.tertiary,
-                                modifier = Modifier.size(18.dp)
-                            )
-                            Text(
-                                text = s.needsReviewTitle,
-                                style = MaterialTheme.typography.titleMedium,
-                                fontWeight = FontWeight.Bold,
-                                color = MaterialTheme.colorScheme.onBackground
-                            )
-                        }
- 
-                        reviewPreviewModules.forEach { mod ->
-                            val reviewCount = mod.needsReviewCount
-                            OutlinedCard(
-                                onClick = { onOpenModule(mod) },
-                                shape = RoundedCornerShape(16.dp),
-                                colors = CardDefaults.outlinedCardColors(
-                                    containerColor = MaterialTheme.colorScheme.surfaceContainerLow
-                                ),
+                            Row(
                                 modifier = Modifier
                                     .fillMaxWidth()
-                                    .testTag("needs_review_module_${mod.id}")
+                                    .padding(14.dp),
+                                verticalAlignment = Alignment.CenterVertically,
+                                horizontalArrangement = Arrangement.spacedBy(12.dp)
                             ) {
-                                Row(
-                                    modifier = Modifier
-                                        .fillMaxWidth()
-                                        .padding(14.dp),
-                                    verticalAlignment = Alignment.CenterVertically,
-                                    horizontalArrangement = Arrangement.SpaceBetween
-                                ) {
-                                    Column(
-                                        modifier = Modifier.weight(1f),
-                                        verticalArrangement = Arrangement.spacedBy(3.dp)
-                                    ) {
-                                        Text(
-                                            text = mod.title,
-                                            style = MaterialTheme.typography.titleSmall,
-                                            fontWeight = FontWeight.Bold,
-                                            color = MaterialTheme.colorScheme.onSurface,
-                                            maxLines = 1,
-                                            overflow = TextOverflow.Ellipsis
-                                        )
-                                        Text(
-                                            text = "${s.needsReviewLabel}: $reviewCount • ${s.masteredLabel}: ${mod.masteredCount}/${mod.cards.size}",
-                                            style = MaterialTheme.typography.bodySmall,
-                                            color = MaterialTheme.colorScheme.tertiary
-                                        )
-                                    }
-                                    Icon(
-                                        imageVector = Icons.AutoMirrored.Filled.ArrowForward,
-                                        contentDescription = null,
-                                        tint = MaterialTheme.colorScheme.primary
+                                Icon(
+                                    imageVector = Icons.Default.CheckCircle,
+                                    contentDescription = null,
+                                    tint = MaterialTheme.colorScheme.primary,
+                                    modifier = Modifier.size(24.dp)
+                                )
+                                Column(verticalArrangement = Arrangement.spacedBy(2.dp)) {
+                                    Text(
+                                        text = s.reviewEmptyTitle,
+                                        style = MaterialTheme.typography.titleSmall,
+                                        fontWeight = FontWeight.Bold,
+                                        color = MaterialTheme.colorScheme.onSurface
+                                    )
+                                    Text(
+                                        text = if (nextDue != null) {
+                                            "${s.reviewNextDue} ${ReviewIntervalFormat.format(nextDue - reviewSnapshot.nowMs, activeLanguage)}"
+                                        } else {
+                                            s.reviewEmptySubtitle
+                                        },
+                                        style = MaterialTheme.typography.bodySmall,
+                                        color = MaterialTheme.colorScheme.onSurfaceVariant
                                     )
                                 }
+                            }
+                        }
+                    } else {
+                        val visibleCardsTotal = reviewSnapshot.dueModules.sumOf { it.dueCount }
+                        ElevatedCard(
+                            shape = RoundedCornerShape(18.dp),
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .testTag("review_summary_card")
+                        ) {
+                            Column(
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .padding(16.dp),
+                                verticalArrangement = Arrangement.spacedBy(10.dp)
+                            ) {
+                                Text(
+                                    text = "${s.reviewCardsWord}: $visibleCardsTotal • ${s.reviewModulesWord}: ${reviewSnapshot.dueModules.size}",
+                                    style = MaterialTheme.typography.titleSmall,
+                                    fontWeight = FontWeight.Bold,
+                                    color = MaterialTheme.colorScheme.onSurface,
+                                    modifier = Modifier.testTag("review_total_text")
+                                )
+                                Button(
+                                    onClick = { onStartReview(null) },
+                                    modifier = Modifier
+                                        .fillMaxWidth()
+                                        .testTag("start_review_all_button"),
+                                    shape = RoundedCornerShape(14.dp)
+                                ) {
+                                    Icon(
+                                        imageVector = Icons.Default.Refresh,
+                                        contentDescription = null,
+                                        modifier = Modifier.size(18.dp)
+                                    )
+                                    Spacer(modifier = Modifier.width(8.dp))
+                                    Text(
+                                        text = "${s.reviewStartAll} ($visibleCardsTotal)",
+                                        fontWeight = FontWeight.Bold
+                                    )
+                                }
+                            }
+                        }
+
+                        // Модули листаются вправо-влево страницами по REVIEW_PAGE_SIZE: виден весь список, а не «+ N».
+                        val reviewPages = remember(reviewSnapshot.dueModules) { reviewSnapshot.dueModules.chunked(REVIEW_PAGE_SIZE) }
+                        val reviewPagerState = rememberPagerState(pageCount = { reviewPages.size })
+                        val hideLabel = when (activeLanguage) {
+                            AppLanguage.RU -> "Убрать из повторений"
+                            AppLanguage.EN -> "Remove from reviews"
+                            AppLanguage.ES -> "Quitar de los repasos"
+                        }
+                        HorizontalPager(
+                            state = reviewPagerState,
+                            // Справа выглядывает край следующей страницы — видно, что список можно листать.
+                            contentPadding = PaddingValues(end = if (reviewPages.size > 1) 28.dp else 0.dp),
+                            pageSpacing = 12.dp,
+                            verticalAlignment = Alignment.Top,
+                            key = { page -> reviewPages.getOrNull(page)?.firstOrNull()?.moduleId ?: page },
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .testTag("review_modules_pager")
+                        ) { page ->
+                            Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
+                                reviewPages.getOrNull(page).orEmpty().forEach { summary ->
+                                    DueModuleCard(
+                                        summary = summary,
+                                        reviewLabel = s.needsReviewLabel,
+                                        hideLabel = hideLabel,
+                                        onOpen = { onStartReview(summary.moduleId) },
+                                        onHide = { onExcludeReviewModule(summary.moduleId) }
+                                    )
+                                }
+                            }
+                        }
+
+                        if (reviewPages.size > 1) {
+                            PagerDots(state = reviewPagerState, count = reviewPages.size)
+                        }
+
+                    }
+
+                    // Убранные из повторений модули: строка видна всегда (даже когда повторять нечего),
+                    // чтобы их можно было вернуть.
+                    if (excludedModules.isNotEmpty()) {
+                        Row(
+                            modifier = Modifier.fillMaxWidth(),
+                            verticalAlignment = Alignment.CenterVertically
+                        ) {
+                            Text(
+                                text = when (activeLanguage) {
+                                    AppLanguage.RU -> "Убрано из повторений: ${excludedModules.size}"
+                                    AppLanguage.EN -> "Removed from reviews: ${excludedModules.size}"
+                                    AppLanguage.ES -> "Quitados de repasos: ${excludedModules.size}"
+                                },
+                                style = MaterialTheme.typography.bodySmall,
+                                color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                modifier = Modifier
+                                    .weight(1f)
+                                    .padding(start = 4.dp)
+                            )
+                            TextButton(
+                                onClick = { showExcludedDialog = true },
+                                modifier = Modifier.testTag("review_manage_excluded_button")
+                            ) {
+                                Text(
+                                    text = when (activeLanguage) {
+                                        AppLanguage.RU -> "Управлять"
+                                        AppLanguage.EN -> "Manage"
+                                        AppLanguage.ES -> "Gestionar"
+                                    },
+                                    style = MaterialTheme.typography.labelLarge
+                                )
                             }
                         }
                     }
                 }
             }
 
-            // 5. "Недавние" (Recents) Section
-            item {
+            if (recentModules.isNotEmpty()) item(key = "home_recents", contentType = "home_recents") {
                 Column(
                     modifier = Modifier
                         .fillMaxWidth()
@@ -540,8 +714,7 @@ fun HomeScreen(
                 }
             }
 
-            // 6. NEW: "Ваши карточки" Section (Max 3 pages horizontal pager + Library button on the right)
-            item {
+            item(key = "home_user_cards", contentType = "home_user_cards") {
                 val displayPages = displayUserPages
                 val userCardsPagerState = rememberPagerState(pageCount = { displayPages.size.coerceAtLeast(1) })
 
@@ -593,28 +766,9 @@ fun HomeScreen(
                         }
 
                         if (displayPages.size > 1) {
-                            Row(
-                                modifier = Modifier.fillMaxWidth(),
-                                horizontalArrangement = Arrangement.Center,
-                                verticalAlignment = Alignment.CenterVertically
-                            ) {
-                                repeat(displayPages.size) { idx ->
-                                    val isSelected = userCardsPagerState.currentPage == idx
-                                    Box(
-                                        modifier = Modifier
-                                            .padding(horizontal = 3.dp)
-                                            .size(if (isSelected) 8.dp else 5.dp)
-                                            .clip(CircleShape)
-                                            .background(
-                                                if (isSelected) MaterialTheme.colorScheme.primary
-                                                else MaterialTheme.colorScheme.outlineVariant
-                                            )
-                                    )
-                                }
-                            }
+                            PagerDots(state = userCardsPagerState, count = displayPages.size)
                         }
                     } else {
-                        // Empty state: prompt to create user's first module
                         Card(
                             onClick = onOpenCreateModule,
                             shape = RoundedCornerShape(18.dp),
@@ -670,8 +824,7 @@ fun HomeScreen(
                 }
             }
 
-            // 7. "Все модули" (All Modules Overview)
-            item {
+            item(key = "home_tail", contentType = "home_tail") {
                 Text(
                     text = s.nextUpTitle,
                     style = MaterialTheme.typography.titleMedium,
@@ -681,7 +834,7 @@ fun HomeScreen(
                 )
             }
 
-            items(filteredModules, key = { it.id }) { mod ->
+            items(modules, key = { it.id }) { mod ->
                 ModuleOverviewCard(
                     module = mod,
                     onClick = { onOpenModule(mod) },
@@ -713,7 +866,6 @@ fun HomeScreen(
                     modifier = Modifier.padding(bottom = 4.dp)
                 )
 
-                // Clean "Новый учебный модуль" without "ИИ" or explanations
                 CreateActionRow(
                     icon = Icons.Default.Style,
                     title = "Новый учебный модуль",
@@ -1214,4 +1366,214 @@ private fun CreateActionRow(
             )
         }
     }
+}
+
+
+/** Сколько модулей «к повторению» на одной странице листаемого блока на главной. */
+private const val REVIEW_PAGE_SIZE = 5
+
+/**
+ * Карточка модуля в блоке «Требуют повторения». Тап — начать повторение этого модуля;
+ * долгое нажатие — меню с «Не показывать сейчас» (модуль скрывается из блока до завтра).
+ */
+@OptIn(ExperimentalFoundationApi::class)
+@Composable
+private fun DueModuleCard(
+    summary: DueModuleSummary,
+    reviewLabel: String,
+    hideLabel: String,
+    onOpen: () -> Unit,
+    onHide: () -> Unit
+) {
+    val haptic = LocalHapticFeedback.current
+    var menuExpanded by remember { mutableStateOf(false) }
+    val shape = RoundedCornerShape(16.dp)
+    Box {
+        OutlinedCard(
+            shape = shape,
+            colors = CardDefaults.outlinedCardColors(
+                containerColor = MaterialTheme.colorScheme.surfaceContainerLow
+            ),
+            modifier = Modifier
+                .fillMaxWidth()
+                .clip(shape)
+                .combinedClickable(
+                    onClick = onOpen,
+                    onLongClick = {
+                        haptic.performHapticFeedback(HapticFeedbackType.LongPress)
+                        menuExpanded = true
+                    }
+                )
+                .testTag("needs_review_module_${summary.moduleId}")
+        ) {
+            Row(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .padding(14.dp),
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.SpaceBetween
+            ) {
+                Column(
+                    modifier = Modifier.weight(1f),
+                    verticalArrangement = Arrangement.spacedBy(3.dp)
+                ) {
+                    Text(
+                        text = summary.moduleTitle,
+                        style = MaterialTheme.typography.titleSmall,
+                        fontWeight = FontWeight.Bold,
+                        color = MaterialTheme.colorScheme.onSurface,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis
+                    )
+                    Text(
+                        text = "$reviewLabel: ${summary.dueCount} / ${summary.totalCards}",
+                        style = MaterialTheme.typography.bodySmall,
+                        color = MaterialTheme.colorScheme.tertiary
+                    )
+                }
+                Icon(
+                    imageVector = Icons.AutoMirrored.Filled.ArrowForward,
+                    contentDescription = null,
+                    tint = MaterialTheme.colorScheme.primary
+                )
+            }
+        }
+        DropdownMenu(
+            expanded = menuExpanded,
+            onDismissRequest = { menuExpanded = false }
+        ) {
+            DropdownMenuItem(
+                text = { Text(hideLabel) },
+                leadingIcon = {
+                    Icon(
+                        imageVector = Icons.Default.VisibilityOff,
+                        contentDescription = null
+                    )
+                },
+                onClick = {
+                    menuExpanded = false
+                    onHide()
+                },
+                modifier = Modifier.testTag("hide_review_module_${summary.moduleId}")
+            )
+        }
+    }
+}
+
+
+/** Точки-индикаторы страниц. Текущая страница читается при рисовании, поэтому смена страницы не пересобирает блок. */
+@Composable
+private fun PagerDots(state: PagerState, count: Int, modifier: Modifier = Modifier) {
+    val active = MaterialTheme.colorScheme.primary
+    val inactive = MaterialTheme.colorScheme.outlineVariant
+    Canvas(
+        modifier = modifier
+            .fillMaxWidth()
+            .height(8.dp)
+    ) {
+        val slot = 12.dp.toPx()
+        val startX = (size.width - slot * count) / 2f + slot / 2f
+        val page = state.currentPage
+        for (i in 0 until count) {
+            val selected = i == page
+            drawCircle(
+                color = if (selected) active else inactive,
+                radius = (if (selected) 4.dp else 2.5.dp).toPx(),
+                center = Offset(startX + i * slot, size.height / 2f)
+            )
+        }
+    }
+}
+
+/** Модули, убранные из повторений: можно вернуть по одному или все сразу. */
+@Composable
+private fun ExcludedReviewDialog(
+    modules: List<StudyModule>,
+    language: AppLanguage,
+    onRestore: (String) -> Unit,
+    onRestoreAll: () -> Unit,
+    onDismiss: () -> Unit
+) {
+    AlertDialog(
+        onDismissRequest = onDismiss,
+        title = {
+            Text(
+                when (language) {
+                    AppLanguage.RU -> "Убрано из повторений"
+                    AppLanguage.EN -> "Removed from reviews"
+                    AppLanguage.ES -> "Quitados de los repasos"
+                }
+            )
+        },
+        text = {
+            Column(verticalArrangement = Arrangement.spacedBy(4.dp)) {
+                Text(
+                    text = when (language) {
+                        AppLanguage.RU -> "Эти модули не попадают в «Требуют повторения», «Повторить сейчас» и уведомления. Сами модули и их карточки остаются на месте."
+                        AppLanguage.EN -> "These modules are left out of “Needs review”, “Review now” and notifications. The modules and their cards stay as they are."
+                        AppLanguage.ES -> "Estos módulos no aparecen en «Requieren repaso», «Repasar ahora» ni en los avisos. Los módulos y sus tarjetas se conservan."
+                    },
+                    style = MaterialTheme.typography.bodySmall,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant
+                )
+                Column(
+                    modifier = Modifier
+                        .heightIn(max = 280.dp)
+                        .verticalScroll(rememberScrollState())
+                ) {
+                    modules.forEach { mod ->
+                        Row(
+                            modifier = Modifier.fillMaxWidth(),
+                            verticalAlignment = Alignment.CenterVertically
+                        ) {
+                            Text(
+                                text = mod.title,
+                                style = MaterialTheme.typography.bodyMedium,
+                                maxLines = 2,
+                                overflow = TextOverflow.Ellipsis,
+                                modifier = Modifier.weight(1f)
+                            )
+                            TextButton(
+                                onClick = { onRestore(mod.id) },
+                                modifier = Modifier.testTag("review_restore_${mod.id}")
+                            ) {
+                                Text(
+                                    when (language) {
+                                        AppLanguage.RU -> "Вернуть"
+                                        AppLanguage.EN -> "Restore"
+                                        AppLanguage.ES -> "Devolver"
+                                    }
+                                )
+                            }
+                        }
+                    }
+                }
+            }
+        },
+        confirmButton = {
+            TextButton(
+                onClick = onRestoreAll,
+                modifier = Modifier.testTag("review_restore_all_button")
+            ) {
+                Text(
+                    when (language) {
+                        AppLanguage.RU -> "Вернуть все"
+                        AppLanguage.EN -> "Restore all"
+                        AppLanguage.ES -> "Devolver todos"
+                    }
+                )
+            }
+        },
+        dismissButton = {
+            TextButton(onClick = onDismiss) {
+                Text(
+                    when (language) {
+                        AppLanguage.RU -> "Закрыть"
+                        AppLanguage.EN -> "Close"
+                        AppLanguage.ES -> "Cerrar"
+                    }
+                )
+            }
+        }
+    )
 }

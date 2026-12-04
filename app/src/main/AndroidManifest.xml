@@ -4,6 +4,10 @@
 
     <uses-permission android:name="android.permission.INTERNET" />
     <uses-permission android:name="android.permission.ACCESS_NETWORK_STATE" />
+    <!-- Уведомления о повторении (на Android 13+ запрашивается в приложении) -->
+    <uses-permission android:name="android.permission.POST_NOTIFICATIONS" />
+    <!-- Восстановить напоминание после перезагрузки телефона -->
+    <uses-permission android:name="android.permission.RECEIVE_BOOT_COMPLETED" />
 
     <application
         android:allowBackup="true"
@@ -26,6 +30,30 @@
                 <category android:name="android.intent.category.LAUNCHER" />
             </intent-filter>
         </activity>
+
+        <!-- Будильник напоминаний о повторении и пересчёт после перезагрузки / смены времени -->
+        <receiver
+            android:name=".quizapp.notifications.ReviewReminderReceiver"
+            android:exported="false">
+            <intent-filter>
+                <action android:name="com.burmal.quizapp.action.REVIEW_ALARM" />
+                <action android:name="android.intent.action.BOOT_COMPLETED" />
+                <action android:name="android.intent.action.MY_PACKAGE_REPLACED" />
+                <action android:name="android.intent.action.TIME_SET" />
+                <action android:name="android.intent.action.TIMEZONE_CHANGED" />
+            </intent-filter>
+        </receiver>
+
+        <!-- Отдаёт приложениям для «Поделиться» файл экспорта (.json) из кэша, не открывая остальные файлы -->
+        <provider
+            android:name="androidx.core.content.FileProvider"
+            android:authorities="${applicationId}.fileprovider"
+            android:exported="false"
+            android:grantUriPermissions="true">
+            <meta-data
+                android:name="android.support.FILE_PROVIDER_PATHS"
+                android:resource="@xml/file_paths" />
+        </provider>
     </application>
 
 </manifest>

@@ -33,7 +33,6 @@ fun HeaderCounters(
         horizontalArrangement = Arrangement.SpaceBetween,
         verticalAlignment = Alignment.CenterVertically
     ) {
-        // Left pill: Still learning / Review count
         Surface(
             shape = RoundedCornerShape(topEnd = 20.dp, bottomEnd = 20.dp, topStart = 8.dp, bottomStart = 8.dp),
             color = StatusLearningDark.copy(alpha = 0.14f),
@@ -49,7 +48,6 @@ fun HeaderCounters(
             )
         }
 
-        // Center progress label
         Text(
             text = "${currentIndex + 1} / $totalCount",
             color = MaterialTheme.colorScheme.onSurfaceVariant,
@@ -58,7 +56,6 @@ fun HeaderCounters(
             modifier = Modifier.testTag("counter_progress_text")
         )
 
-        // Right pill: Known / Mastered count
         Surface(
             shape = RoundedCornerShape(topStart = 20.dp, bottomStart = 20.dp, topEnd = 8.dp, bottomEnd = 8.dp),
             color = StatusMasteredDark.copy(alpha = 0.14f),

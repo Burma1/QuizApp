@@ -30,6 +30,14 @@ object ChatAttachmentHelper {
     private const val MAX_PDF_BYTES = 8 * 1024 * 1024
     private const val MAX_PDF_PAGES_RENDER = 4
 
+    // ZIP: защита от слишком больших архивов и «бомб» (маленький архив, огромное содержимое).
+    private const val MAX_ZIP_FILE_BYTES = 50L * 1024 * 1024
+    private const val MAX_ZIP_UNCOMPRESSED_BYTES = 60L * 1024 * 1024
+    private const val MAX_ZIP_ENTRY_BYTES = 6 * 1024 * 1024
+    private const val MAX_ZIP_ENTRIES = 500
+    private const val MAX_ZIP_IMAGES = 6
+    private const val MAX_ZIP_TEXT_CHARS = 60_000
+
     suspend fun loadImageAttachment(context: Context, uri: Uri): ChatAttachment? = withContext(Dispatchers.IO) {
         val meta = queryUriMeta(context, uri)
         val fileName = meta.first.ifBlank { "photo_${System.currentTimeMillis()}.jpg" }
@@ -51,7 +59,13 @@ object ChatAttachmentHelper {
             val lowerName = fileName.lowercase()
             val detectedMime = context.contentResolver.getType(uri) ?: guessMimeFromExtension(lowerName)
 
-            // 1. Image picked via document picker
+            // ZIP-архив: читаем список файлов, текст, DOCX и картинки внутри
+            if (lowerName.endsWith(".zip") || detectedMime == "application/zip" ||
+                detectedMime == "application/x-zip-compressed"
+            ) {
+                return@withContext loadZipAttachment(context, uri, fileName, sizeBytes)
+            }
+
             if (detectedMime.startsWith("image/") || lowerName.endsWith(".jpg") || lowerName.endsWith(".jpeg") ||
                 lowerName.endsWith(".png") || lowerName.endsWith(".webp")
             ) {
@@ -69,7 +83,6 @@ object ChatAttachmentHelper {
                 )
             }
 
-            // 2. PDF file
             if (detectedMime == "application/pdf" || lowerName.endsWith(".pdf")) {
                 val pdfBytes = readBytesLimited(context, uri, MAX_PDF_BYTES)
                 val pdfBase64 = if (pdfBytes != null && pdfBytes.size <= MAX_PDF_BYTES) {
@@ -99,7 +112,6 @@ object ChatAttachmentHelper {
                 )
             }
 
-            // 3. DOCX Word document
             if (lowerName.endsWith(".docx") ||
                 detectedMime == "application/vnd.openxmlformats-officedocument.wordprocessingml.document"
             ) {
@@ -119,7 +131,6 @@ object ChatAttachmentHelper {
                 )
             }
 
-            // 4. Text-based files (.txt, .csv, .tsv, .json, .md, .xml, .html, code, etc.)
             if (isTextLikeFile(detectedMime, lowerName)) {
                 val rawText = context.contentResolver.openInputStream(uri)?.use { stream ->
                     val bytes = stream.readBytes()
@@ -142,7 +153,7 @@ object ChatAttachmentHelper {
 
             Result.failure(
                 IllegalArgumentException(
-                    "Формат файла «$fileName» не поддерживается. Можно прикреплять фото, PDF, DOCX, TXT, MD, CSV, TSV, JSON и код."
+                    "Формат файла «$fileName» не поддерживается. Можно прикреплять фото, PDF, DOCX, ZIP, TXT, MD, CSV, TSV, JSON и код."
                 )
             )
         } catch (e: Exception) {
@@ -177,6 +188,7 @@ object ChatAttachmentHelper {
         lowerName.endsWith(".xml") -> "application/xml"
         lowerName.endsWith(".html") || lowerName.endsWith(".htm") -> "text/html"
         lowerName.endsWith(".pdf") -> "application/pdf"
+        lowerName.endsWith(".zip") -> "application/zip"
         lowerName.endsWith(".docx") -> "application/vnd.openxmlformats-officedocument.wordprocessingml.document"
         lowerName.endsWith(".jpg") || lowerName.endsWith(".jpeg") -> "image/jpeg"
         lowerName.endsWith(".png") -> "image/png"
@@ -221,9 +233,14 @@ object ChatAttachmentHelper {
     }
 
     private fun extractDocxText(context: Context, uri: Uri): String {
+        val bytes = context.contentResolver.openInputStream(uri)?.use { it.readBytes() } ?: return ""
+        return extractDocxTextFromBytes(bytes)
+    }
+
+    private fun extractDocxTextFromBytes(docxBytes: ByteArray): String {
         val sb = StringBuilder()
-        context.contentResolver.openInputStream(uri)?.use { stream ->
-            ZipInputStream(stream).use { zip ->
+        try {
+            ZipInputStream(ByteArrayInputStream(docxBytes)).use { zip ->
                 var entry = zip.nextEntry
                 while (entry != null) {
                     if (entry.name == "word/document.xml") {
@@ -262,8 +279,202 @@ object ChatAttachmentHelper {
                     entry = zip.nextEntry
                 }
             }
+        } catch (_: Exception) {
         }
         return sb.toString().replace(Regex("\n{3,}"), "\n\n").trim()
+    }
+
+    /**
+     * ZIP целиком не отправляется: в модель уходит список файлов и содержимое понятных файлов внутри
+     * (текст, код, DOCX), а до [MAX_ZIP_IMAGES] картинок — как изображения. Ничего не распаковывается на диск.
+     */
+    private fun loadZipAttachment(
+        context: Context,
+        uri: Uri,
+        fileName: String,
+        sizeBytes: Long
+    ): Result<ChatAttachment> {
+        if (sizeBytes > MAX_ZIP_FILE_BYTES) {
+            return Result.failure(
+                IllegalArgumentException("Архив «$fileName» слишком большой (больше ${MAX_ZIP_FILE_BYTES / (1024 * 1024)} МБ).")
+            )
+        }
+        val listing = StringBuilder()
+        val contents = StringBuilder()
+        val images = mutableListOf<String>()
+        var filesCount = 0
+        var textFiles = 0
+        var skippedImages = 0
+        var skippedOther = 0
+        var totalRead = 0L
+        var truncatedScan = false
+
+        try {
+            val stream = context.contentResolver.openInputStream(uri)
+                ?: return Result.failure(IllegalArgumentException("Не удалось открыть архив «$fileName»."))
+            ZipInputStream(stream).use { zip ->
+                var entry = zip.nextEntry
+                var scanned = 0
+                while (entry != null) {
+                    if (scanned >= MAX_ZIP_ENTRIES || totalRead > MAX_ZIP_UNCOMPRESSED_BYTES) {
+                        truncatedScan = true
+                        break
+                    }
+                    scanned++
+                    val path = entry.name.orEmpty()
+                    val lower = path.lowercase()
+                    val isService = path.startsWith("__MACOSX/") || lower.endsWith(".ds_store") ||
+                        lower.endsWith("thumbs.db") || path.substringAfterLast('/').startsWith("._")
+                    if (!entry.isDirectory && !isService) {
+                        filesCount++
+                        val wantsText = isTextLikeFile("", lower)
+                        val wantsDocx = lower.endsWith(".docx")
+                        val wantsImage = lower.endsWith(".jpg") || lower.endsWith(".jpeg") ||
+                            lower.endsWith(".png") || lower.endsWith(".webp")
+
+                        // Читаем только нужные файлы; остальное пропускаем с учётом лимита объёма.
+                        val bytes: ByteArray? = if (wantsText || wantsDocx || wantsImage) {
+                            readEntryLimited(zip, MAX_ZIP_ENTRY_BYTES) { totalRead += it }
+                        } else {
+                            drainEntry(zip) { totalRead += it }
+                            null
+                        }
+                        listing.append("- ").append(path).append('\n')
+
+                        when {
+                            bytes == null -> skippedOther++
+                            wantsText -> {
+                                val text = String(bytes, StandardCharsets.UTF_8).removePrefix("\uFEFF").trim()
+                                if (text.isNotBlank()) {
+                                    textFiles++
+                                    contents.append("--- ").append(path).append(" ---\n").append(text).append("\n\n")
+                                }
+                            }
+                            wantsDocx -> {
+                                val text = extractDocxTextFromBytes(bytes)
+                                if (text.isNotBlank()) {
+                                    textFiles++
+                                    contents.append("--- ").append(path).append(" ---\n").append(text).append("\n\n")
+                                }
+                            }
+                            wantsImage -> {
+                                if (images.size < MAX_ZIP_IMAGES) {
+                                    encodeImageBytesToJpegBase64(bytes)?.let { images.add(it) } ?: skippedImages++
+                                } else {
+                                    skippedImages++
+                                }
+                            }
+                        }
+                    }
+                    zip.closeEntry()
+                    entry = zip.nextEntry
+                }
+            }
+        } catch (e: Exception) {
+            return Result.failure(IllegalArgumentException("Не удалось прочитать архив «$fileName»: ${e.localizedMessage ?: "файл повреждён"}"))
+        }
+
+        if (filesCount == 0) {
+            return Result.failure(IllegalArgumentException("Архив «$fileName» пуст."))
+        }
+
+        val header = StringBuilder()
+        header.append("[ZIP-архив «").append(fileName).append("», файлов: ").append(filesCount)
+        if (truncatedScan) header.append(" (просмотрена только часть архива)")
+        header.append("]\nСодержимое архива:\n").append(listing)
+        if (images.isNotEmpty() || skippedImages > 0) {
+            header.append("\nКартинок передано как изображения: ").append(images.size)
+            if (skippedImages > 0) header.append(" (ещё $skippedImages не переданы — лимит $MAX_ZIP_IMAGES или не удалось прочитать)")
+            header.append('\n')
+        }
+        if (skippedOther > 0) {
+            header.append("\nФайлы других форматов (PDF, медиа, вложенные архивы и т.п.) в списке есть, но их содержимое не читается.\n")
+        }
+        val combined = header.toString() + (if (contents.isNotEmpty()) "\n" + contents else "")
+        val finalText = if (combined.length > MAX_ZIP_TEXT_CHARS) {
+            combined.take(MAX_ZIP_TEXT_CHARS) + "\n\n[...содержимое архива сокращено до $MAX_ZIP_TEXT_CHARS символов...]"
+        } else combined
+
+        return Result.success(
+            ChatAttachment(
+                name = fileName,
+                mimeType = "application/zip",
+                type = ChatAttachmentType.FILE,
+                uriString = uri.toString(),
+                pdfPageImagesBase64 = images,
+                extractedText = finalText.trim(),
+                sizeBytes = sizeBytes
+            )
+        )
+    }
+
+    /** Читает текущую запись архива, но не больше [maxBytes]; остаток выбрасывает (с учётом общего лимита). */
+    private fun readEntryLimited(zip: ZipInputStream, maxBytes: Int, onRead: (Int) -> Unit): ByteArray? {
+        val out = ByteArrayOutputStream()
+        val buf = ByteArray(16 * 1024)
+        var overflow = false
+        while (true) {
+            val n = zip.read(buf)
+            if (n < 0) break
+            onRead(n)
+            if (!overflow) {
+                if (out.size() + n > maxBytes) overflow = true else out.write(buf, 0, n)
+            }
+        }
+        return if (overflow) null else out.toByteArray()
+    }
+
+    private fun drainEntry(zip: ZipInputStream, onRead: (Int) -> Unit) {
+        val buf = ByteArray(16 * 1024)
+        while (true) {
+            val n = zip.read(buf)
+            if (n < 0) break
+            onRead(n)
+        }
+    }
+
+    private fun encodeImageBytesToJpegBase64(bytes: ByteArray): String? {
+        return try {
+            val boundsOpts = BitmapFactory.Options().apply { inJustDecodeBounds = true }
+            BitmapFactory.decodeByteArray(bytes, 0, bytes.size, boundsOpts)
+            if (boundsOpts.outWidth <= 0 || boundsOpts.outHeight <= 0) return null
+            var sampleSize = 1
+            while (boundsOpts.outWidth / sampleSize > MAX_IMAGE_DIMENSION * 2 ||
+                boundsOpts.outHeight / sampleSize > MAX_IMAGE_DIMENSION * 2
+            ) sampleSize *= 2
+            val decoded = BitmapFactory.decodeByteArray(bytes, 0, bytes.size, BitmapFactory.Options().apply { inSampleSize = sampleSize })
+                ?: return null
+            val rotation = try {
+                when (ExifInterface(ByteArrayInputStream(bytes)).getAttributeInt(ExifInterface.TAG_ORIENTATION, ExifInterface.ORIENTATION_NORMAL)) {
+                    ExifInterface.ORIENTATION_ROTATE_90 -> 90f
+                    ExifInterface.ORIENTATION_ROTATE_180 -> 180f
+                    ExifInterface.ORIENTATION_ROTATE_270 -> 270f
+                    else -> 0f
+                }
+            } catch (_: Exception) { 0f }
+            val oriented = if (rotation != 0f) {
+                val r = Bitmap.createBitmap(decoded, 0, 0, decoded.width, decoded.height, Matrix().apply { postRotate(rotation) }, true)
+                if (r != decoded) decoded.recycle()
+                r
+            } else decoded
+            val scaled = if (oriented.width > MAX_IMAGE_DIMENSION || oriented.height > MAX_IMAGE_DIMENSION) {
+                val ratio = minOf(MAX_IMAGE_DIMENSION.toFloat() / oriented.width, MAX_IMAGE_DIMENSION.toFloat() / oriented.height)
+                val sc = Bitmap.createScaledBitmap(
+                    oriented,
+                    (oriented.width * ratio).toInt().coerceAtLeast(1),
+                    (oriented.height * ratio).toInt().coerceAtLeast(1),
+                    true
+                )
+                if (sc != oriented) oriented.recycle()
+                sc
+            } else oriented
+            val out = ByteArrayOutputStream()
+            scaled.compress(Bitmap.CompressFormat.JPEG, 85, out)
+            scaled.recycle()
+            Base64.encodeToString(out.toByteArray(), Base64.NO_WRAP)
+        } catch (_: Exception) {
+            null
+        }
     }
 
     private fun renderPdfPagesToBase64(context: Context, uri: Uri, maxPages: Int): List<String> {

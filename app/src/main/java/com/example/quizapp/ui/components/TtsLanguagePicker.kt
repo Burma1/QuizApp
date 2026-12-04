@@ -184,7 +184,6 @@ fun TtsLanguagePickerSheet(
                 .navigationBarsPadding()
                 .padding(bottom = 16.dp)
         ) {
-            // Header with Title, Text Preview, and Search Toggle Button
             Row(
                 modifier = Modifier
                     .fillMaxWidth()
@@ -236,7 +235,6 @@ fun TtsLanguagePickerSheet(
                 }
             }
 
-            // Expandable Search Input
             AnimatedVisibility(visible = isSearchExpanded) {
                 OutlinedTextField(
                     value = searchQuery,
@@ -273,7 +271,6 @@ fun TtsLanguagePickerSheet(
 
             Spacer(modifier = Modifier.height(8.dp))
 
-            // Recently Used Languages Section + Trash Clear Button
             if (recentOptions.isNotEmpty()) {
                 Row(
                     modifier = Modifier

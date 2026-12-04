@@ -1,6 +1,7 @@
 package com.example.quizapp.data.ai
 
 import android.os.Build
+import android.util.Base64
 import android.util.Log
 import com.example.quizapp.data.model.AiProvider
 import com.example.quizapp.data.model.ChatAttachment
@@ -9,6 +10,7 @@ import com.example.quizapp.data.model.Flashcard
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.TimeoutCancellationException
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.withContext
 import kotlinx.coroutines.withTimeout
 import okhttp3.MediaType.Companion.toMediaType
@@ -37,6 +39,7 @@ class AiClient {
     companion object {
         private const val TAG = "AiClient"
         private const val AI_TIMEOUT_MS = 90_000L
+        private const val IMAGE_TIMEOUT_MS = 120_000L
         const val DEFAULT_FLASHCARD_COUNT = 12
     }
 
@@ -279,7 +282,8 @@ class AiClient {
         prompt: String,
         attachments: List<ChatAttachment> = emptyList(),
         history: List<AiChatTurn> = emptyList(),
-        systemInstruction: String = "Ты — дружелюбный, умный репетитор и собеседник в QuizApp. Веди живой диалог на языке пользователя. Помни контекст предыдущих сообщений диалога и прикреплённых материалов."
+        systemInstruction: String = "Ты — дружелюбный, умный репетитор и собеседник в QuizApp. Веди живой диалог на языке пользователя. Помни контекст предыдущих сообщений диалога и прикреплённых материалов.",
+        onRetry: ((attempt: Int) -> Unit)? = null
     ): String = withContext(Dispatchers.IO) {
         val cleanKey = apiKey.trim()
         if (cleanKey.isBlank()) {
@@ -291,15 +295,20 @@ class AiClient {
         }
 
         val hasImageOrVisionPdf = attachments.any {
-            it.type == ChatAttachmentType.IMAGE || (it.mimeType == "application/pdf" && it.pdfPageImagesBase64.isNotEmpty())
+            it.type == ChatAttachmentType.IMAGE || it.pdfPageImagesBase64.isNotEmpty()
         }
         if (provider == AiProvider.DEEPSEEK && hasImageOrVisionPdf) {
             return@withContext "⚠️ **Модель ${provider.displayName} не поддерживает анализ изображений и сканов PDF напрямую.**\n\n" +
                 "Вы можете переключиться в шапке чата (круг с номером профиля) на профиль **Google Gemini**, **OpenAI** или **OpenRouter**, либо прикрепить текстовый/DOCX/CSV-файл."
         }
 
-        try {
-            withTimeout(AI_TIMEOUT_MS) {
+        // Нет интернета, неверный ключ, квота/429, таймаут и прочее — ошибка сразу, как и раньше.
+        var attempt = 1
+        var rateLimitRetries = 0
+        var result: String? = null
+        while (result == null) {
+            try {
+                result = withTimeout(AI_TIMEOUT_MS) {
                 when (provider) {
                     AiProvider.GOOGLE_GEMINI -> callGeminiDirectHttp(
                         apiKey = cleanKey,
@@ -348,31 +357,59 @@ class AiClient {
                         history = history
                     )
                 }
+                }
+            } catch (e: AiHttpException) {
+                // Временный лимит запросов в минуту (429 с «retry in N s») — ждём и повторяем.
+                val rateWait = AiRetryPolicy.rateLimitWaitMs(e.code, e.detailedMessage)
+                val canRetryServer = AiRetryPolicy.isServerSideHttpError(e.code)
+                val canRetryRate = rateWait != null && rateLimitRetries < AiRetryPolicy.MAX_RATE_LIMIT_RETRIES
+                if ((canRetryServer || canRetryRate) && attempt < AiRetryPolicy.MAX_ATTEMPTS) {
+                    if (canRetryRate) rateLimitRetries++
+                    attempt++
+                    onRetry?.invoke(attempt)
+                    delay(AiRetryPolicy.delayBeforeAttemptMs(attempt, rateWait))
+                } else {
+                    result = "⚠️ **Ошибка подключения к ИИ (${provider.displayName})**\n\n${e.detailedMessage}\n\n" +
+                        "• Модель: `${model.ifBlank { provider.defaultModel }}`\n" +
+                        "• Код ответа: `HTTP ${e.code}`\n" +
+                        (if (attempt > 1) "• Попыток: $attempt (сервер ИИ так и не ответил)\n" else "") +
+                        "\n" + AiRetryPolicy.failureHint(e.code, provider.displayName)
+                }
+            } catch (e: TimeoutCancellationException) {
+                result = "⚠️ **Превышено время ожидания ответа (таймаут 90 сек)** от ${provider.displayName}.\n\n" +
+                    "Сервер долго не отвечал. Попробуйте повторить запрос или уменьшить размер текста/файла."
+            } catch (e: CancellationException) {
+                throw e
+            } catch (e: Exception) {
+                val msg = e.localizedMessage ?: e.javaClass.simpleName
+                result = "⚠️ **Ошибка сети или запроса к ${provider.displayName}**\n\n$msg\n\n" +
+                    "Проверьте подключение к интернету и правильность API-ключа в Настройках."
             }
-        } catch (e: AiHttpException) {
-            "⚠️ **Ошибка подключения к ИИ (${provider.displayName})**\n\n${e.detailedMessage}\n\n" +
-                "• Модель: `${model.ifBlank { provider.defaultModel }}`\n" +
-                "• Код ответа: `HTTP ${e.code}`\n\n" +
-                "Проверьте правильность API-ключа и выбранной модели в Настройках."
-        } catch (e: TimeoutCancellationException) {
-            "⚠️ **Превышено время ожидания ответа (таймаут 90 сек)** от ${provider.displayName}.\n\n" +
-                "Сервер долго не отвечал. Попробуйте повторить запрос или уменьшить размер текста/файла."
-        } catch (e: CancellationException) {
-            throw e
-        } catch (e: Exception) {
-            val msg = e.localizedMessage ?: e.javaClass.simpleName
-            "⚠️ **Ошибка сети или запроса к ${provider.displayName}**\n\n$msg\n\n" +
-                "Проверьте подключение к интернету и правильность API-ключа в Настройках."
         }
+        result.orEmpty()
     }
 
-    private fun buildTextWithTextAttachments(text: String, attachments: List<ChatAttachment>, isHistorical: Boolean): String {
+    internal fun buildTextWithTextAttachments(text: String, attachments: List<ChatAttachment>, isHistorical: Boolean): String {
         val textDocs = attachments.filter { !it.extractedText.isNullOrBlank() }
         if (textDocs.isEmpty()) return text
         val sb = StringBuilder()
-        val charLimit = if (isHistorical) 8_000 else 28_000
-        for (doc in textDocs) {
+        // Общий бюджет на все прикреплённые тексты распределяется «по мере использования»:
+        // короткие файлы передаются целиком, а неиспользованный остаток достаётся длинным.
+        val totalBudget = if (isHistorical) 30_000 else 150_000
+        val perDocMax = if (isHistorical) 8_000 else 60_000
+        val perDocMin = if (isHistorical) 2_000 else 6_000
+        val lengths = textDocs.map { it.extractedText.orEmpty().length.coerceAtMost(perDocMax) }
+        val limits = IntArray(textDocs.size)
+        var remaining = totalBudget
+        lengths.indices.sortedBy { lengths[it] }.forEachIndexed { rank, idx ->
+            val fairShare = remaining / (textDocs.size - rank)
+            val lim = minOf(lengths[idx], maxOf(fairShare, perDocMin))
+            limits[idx] = lim
+            remaining = (remaining - lim).coerceAtLeast(0)
+        }
+        textDocs.forEachIndexed { i, doc ->
             val content = doc.extractedText.orEmpty()
+            val charLimit = limits[i]
             val trimmedContent = if (content.length > charLimit) content.take(charLimit) + "\n[...сокращено...]" else content
             sb.append("[Прикреплённый файл «${doc.name}»]:\n").append(trimmedContent).append("\n\n")
         }
@@ -412,7 +449,7 @@ class AiClient {
         throw RuntimeException("Неизвестная ошибка Gemini")
     }
 
-    private fun buildGeminiPartsForTurn(text: String, attachments: List<ChatAttachment>, includeMediaBytes: Boolean, isHistorical: Boolean): JSONArray {
+    internal fun buildGeminiPartsForTurn(text: String, attachments: List<ChatAttachment>, includeMediaBytes: Boolean, isHistorical: Boolean): JSONArray {
         return JSONArray().apply {
             if (includeMediaBytes) {
                 for (att in attachments) {
@@ -440,6 +477,15 @@ class AiClient {
                                     })
                                 })
                             }
+                        }
+                    } else if (att.pdfPageImagesBase64.isNotEmpty()) {
+                        att.pdfPageImagesBase64.forEach { imgB64 ->
+                            put(JSONObject().apply {
+                                put("inline_data", JSONObject().apply {
+                                    put("mime_type", "image/jpeg")
+                                    put("data", imgB64)
+                                })
+                            })
                         }
                     }
                 }
@@ -630,7 +676,6 @@ class AiClient {
                 Log.i(TAG, "Gemini multimodal call failed or timed out: ${e.message}")
             }
         }
-        // Fallback local extraction for image / demo / offline
         return@withContext generateLocalCardsFromImage(moduleId)
     }
 
@@ -676,7 +721,7 @@ class AiClient {
         )
     }
 
-    private fun buildOpenAiMessageContent(
+    internal fun buildOpenAiMessageContent(
         text: String,
         attachments: List<ChatAttachment>,
         includeMediaBytes: Boolean,
@@ -689,7 +734,7 @@ class AiClient {
                 when {
                     att.type == ChatAttachmentType.IMAGE && !att.base64Data.isNullOrBlank() ->
                         listOf((att.mimeType.ifBlank { "image/jpeg" }) to att.base64Data)
-                    att.mimeType == "application/pdf" && att.pdfPageImagesBase64.isNotEmpty() ->
+                    att.pdfPageImagesBase64.isNotEmpty() ->
                         att.pdfPageImagesBase64.map { "image/jpeg" to it }
                     else -> emptyList()
                 }
@@ -786,7 +831,156 @@ class AiClient {
         }
     }
 
-    private fun buildAnthropicMessageContent(
+    /** Провайдеры, у которых есть API генерации картинок. Claude и DeepSeek картинки не рисуют. */
+    fun supportsImageGeneration(provider: AiProvider): Boolean =
+        provider == AiProvider.GOOGLE_GEMINI || provider == AiProvider.OPENAI || provider == AiProvider.OPENROUTER
+
+    /** Возвращает байты сгенерированной картинки (PNG/JPEG) или ошибку с понятным текстом. */
+    suspend fun generateImage(provider: AiProvider, apiKey: String, prompt: String): Result<ByteArray> =
+        withContext(Dispatchers.IO) {
+            val key = apiKey.trim()
+            if (key.isBlank()) {
+                return@withContext Result.failure<ByteArray>(IllegalStateException("не указан API-ключ"))
+            }
+            if (!supportsImageGeneration(provider)) {
+                return@withContext Result.failure<ByteArray>(
+                    IllegalStateException("${provider.displayName} не умеет генерировать картинки")
+                )
+            }
+            try {
+                val bytes = withTimeout(IMAGE_TIMEOUT_MS) {
+                    when (provider) {
+                        AiProvider.GOOGLE_GEMINI -> requestGeminiImage(key, prompt)
+                        AiProvider.OPENAI -> requestOpenAiImage(key, prompt)
+                        else -> requestOpenRouterImage(key, prompt)
+                    }
+                }
+                Result.success(bytes)
+            } catch (e: TimeoutCancellationException) {
+                Result.failure<ByteArray>(RuntimeException("превышено время ожидания ответа"))
+            } catch (e: CancellationException) {
+                throw e
+            } catch (e: AiHttpException) {
+                Result.failure<ByteArray>(RuntimeException("HTTP ${e.code}: ${e.detailedMessage}"))
+            } catch (e: Exception) {
+                Result.failure<ByteArray>(RuntimeException(e.localizedMessage ?: e.javaClass.simpleName))
+            }
+        }
+
+    private fun requestGeminiImage(apiKey: String, prompt: String): ByteArray {
+        val models = listOf("gemini-2.5-flash-image", "gemini-2.0-flash-preview-image-generation")
+        var last: AiHttpException? = null
+        for (model in models) {
+            try {
+                return requestGeminiImageWithModel(apiKey, model, prompt)
+            } catch (e: AiHttpException) {
+                if (e.code != 404) throw e
+                last = e
+            }
+        }
+        throw last ?: RuntimeException("модель генерации картинок недоступна")
+    }
+
+    private fun requestGeminiImageWithModel(apiKey: String, model: String, prompt: String): ByteArray {
+        val url = "https://generativelanguage.googleapis.com/v1beta/models/$model:generateContent?key=$apiKey"
+        val payload = JSONObject().apply {
+            put(
+                "contents",
+                JSONArray().put(
+                    JSONObject().put("parts", JSONArray().put(JSONObject().put("text", prompt)))
+                )
+            )
+            put(
+                "generationConfig",
+                JSONObject().put("responseModalities", JSONArray().put("TEXT").put("IMAGE"))
+            )
+        }
+        val request = Request.Builder().url(url).post(payload.toString().toRequestBody(jsonMediaType)).build()
+        return client.newCall(request).execute().use { response ->
+            val body = response.body?.string() ?: ""
+            if (!response.isSuccessful) {
+                throw AiHttpException(response.code, extractErrorMessage(response.code, body, AiProvider.GOOGLE_GEMINI))
+            }
+            val candidates = JSONObject(body).optJSONArray("candidates")
+            val parts = candidates?.optJSONObject(0)?.optJSONObject("content")?.optJSONArray("parts")
+            if (parts != null) {
+                for (i in 0 until parts.length()) {
+                    val part = parts.optJSONObject(i) ?: continue
+                    val inline = part.optJSONObject("inlineData") ?: part.optJSONObject("inline_data") ?: continue
+                    val data = inline.optString("data")
+                    if (data.isNotBlank()) return@use Base64.decode(data, Base64.DEFAULT)
+                }
+            }
+            val reason = candidates?.optJSONObject(0)?.optString("finishReason").orEmpty()
+            throw RuntimeException("модель не вернула картинку" + if (reason.isNotBlank()) " (причина: $reason)" else "")
+        }
+    }
+
+    private fun requestOpenAiImage(apiKey: String, prompt: String): ByteArray {
+        var last: AiHttpException? = null
+        for (model in listOf("gpt-image-1", "dall-e-3")) {
+            try {
+                return requestOpenAiImageWithModel(apiKey, model, prompt)
+            } catch (e: AiHttpException) {
+                // Нет доступа к модели / модель не найдена — пробуем следующую.
+                if (e.code != 400 && e.code != 403 && e.code != 404) throw e
+                last = e
+            }
+        }
+        throw last ?: RuntimeException("модель генерации картинок недоступна")
+    }
+
+    private fun requestOpenAiImageWithModel(apiKey: String, model: String, prompt: String): ByteArray {
+        val payload = JSONObject().apply {
+            put("model", model)
+            put("prompt", prompt)
+            put("n", 1)
+            put("size", "1024x1024")
+            if (model != "gpt-image-1") put("response_format", "b64_json")
+        }
+        val request = Request.Builder()
+            .url("https://api.openai.com/v1/images/generations")
+            .addHeader("Authorization", "Bearer $apiKey")
+            .post(payload.toString().toRequestBody(jsonMediaType))
+            .build()
+        return client.newCall(request).execute().use { response ->
+            val body = response.body?.string() ?: ""
+            if (!response.isSuccessful) {
+                throw AiHttpException(response.code, extractErrorMessage(response.code, body, AiProvider.OPENAI))
+            }
+            val data = JSONObject(body).optJSONArray("data")?.optJSONObject(0)
+            val b64 = data?.optString("b64_json").orEmpty()
+            if (b64.isBlank()) throw RuntimeException("модель не вернула картинку")
+            Base64.decode(b64, Base64.DEFAULT)
+        }
+    }
+
+    private fun requestOpenRouterImage(apiKey: String, prompt: String): ByteArray {
+        val payload = JSONObject().apply {
+            put("model", "google/gemini-2.5-flash-image")
+            put("messages", JSONArray().put(JSONObject().put("role", "user").put("content", prompt)))
+            put("modalities", JSONArray().put("image").put("text"))
+        }
+        val request = Request.Builder()
+            .url("https://openrouter.ai/api/v1/chat/completions")
+            .addHeader("Authorization", "Bearer $apiKey")
+            .post(payload.toString().toRequestBody(jsonMediaType))
+            .build()
+        return client.newCall(request).execute().use { response ->
+            val body = response.body?.string() ?: ""
+            if (!response.isSuccessful) {
+                throw AiHttpException(response.code, extractErrorMessage(response.code, body, AiProvider.OPENROUTER))
+            }
+            val message = JSONObject(body).optJSONArray("choices")?.optJSONObject(0)?.optJSONObject("message")
+            val images = message?.optJSONArray("images")
+            val dataUrl = images?.optJSONObject(0)?.optJSONObject("image_url")?.optString("url").orEmpty()
+            val b64 = dataUrl.substringAfter("base64,", "")
+            if (b64.isBlank()) throw RuntimeException("модель не вернула картинку")
+            Base64.decode(b64, Base64.DEFAULT)
+        }
+    }
+
+    internal fun buildAnthropicMessageContent(
         text: String,
         attachments: List<ChatAttachment>,
         includeMediaBytes: Boolean,
@@ -798,7 +992,7 @@ class AiClient {
                 when {
                     att.type == ChatAttachmentType.IMAGE && !att.base64Data.isNullOrBlank() ->
                         listOf((att.mimeType.ifBlank { "image/jpeg" }) to att.base64Data)
-                    att.mimeType == "application/pdf" && att.pdfPageImagesBase64.isNotEmpty() ->
+                    att.pdfPageImagesBase64.isNotEmpty() ->
                         att.pdfPageImagesBase64.map { "image/jpeg" to it }
                     else -> emptyList()
                 }
@@ -954,7 +1148,6 @@ class AiClient {
     fun extractRequestedCardCount(topic: String, defaultCount: Int = DEFAULT_FLASHCARD_COUNT): Int {
         val lower = topic.lowercase().trim()
 
-        // 1. Check for explicit range, e.g. "50-70", "50 - 70", "от 50 до 70", "1000-5000"
         val rangeRegex = Regex(
             """(?:от\s*)?(\d{1,5})\s*(?:до|-|–|—|to)\s*(\d{1,5})\s*(?:карточ\w*|слов\w*|термин\w*|элемент\w*|штук\w*|шт\.?|cards?|words?)?""",
             RegexOption.IGNORE_CASE
@@ -968,7 +1161,6 @@ class AiClient {
             }
         }
 
-        // 2. All chemical elements / Mendeleev table: exactly 118 elements
         val isMendeleev = lower.contains("менделеев") ||
             (lower.contains("химическ") && (lower.contains("элемент") || lower.contains("таблиц"))) ||
             (lower.contains("периодическ") && lower.contains("таблиц")) ||
@@ -980,7 +1172,6 @@ class AiClient {
             return 118
         }
 
-        // 3. Explicit pattern like "15 карточек", "1000 карточек", "5000 слов", "по 1000 карточек"
         val explicitRegex = Regex(
             pattern = """(?:\b|по\s+)(\d{1,5})\s*(карточ\w*|слов\w*|термин\w*|элемент\w*|вопрос\w*|идиом\w*|фраз\w*|глагол\w*|штук\w*|шт\.?|cards?|terms?|words?|items?|elements?|questions?|idioms?|phrases?)\b""",
             option = RegexOption.IGNORE_CASE
@@ -993,7 +1184,6 @@ class AiClient {
             }
         }
 
-        // 4. Standalone number in the prompt (excluding things like 3D, A1, B2)
         val standaloneRegex = Regex("""(?<![A-Za-zА-Яа-яЁё])(\d{1,5})(?![A-Za-zА-Яа-яЁё\d])""")
         val standaloneMatch = standaloneRegex.find(lower)
         if (standaloneMatch != null) {
@@ -1003,7 +1193,6 @@ class AiClient {
             }
         }
 
-        // 5. "много" / "сделай много карточек" / "побольше" -> 50-70 range (60 cards)
         val isManyRequest = lower.contains("много") || lower.contains("побольше") ||
             lower.contains("большое количество") || lower.contains("кучу") || lower.contains("максимум") ||
             lower.contains("lots") || lower.contains("many")
@@ -1011,12 +1200,10 @@ class AiClient {
             return 60
         }
 
-        // 6. "все" without Mendeleev table -> extensive set (70 cards)
         if (isAllRequest) {
             return 70
         }
 
-        // 7. Around 12 flashcards (~12) when count is not specified!
         return defaultCount.coerceIn(1, 10000)
     }
 
@@ -1109,7 +1296,6 @@ class AiClient {
         if (parsed.size == targetCount) return parsed
         if (parsed.size > targetCount) return parsed.take(targetCount)
 
-        // O(N) fast deduplication using HashSet so 1000 or 5000 cards build in < 15ms
         val combined = ArrayList<Flashcard>(targetCount)
         val seenTerms = HashSet<String>(targetCount * 2)
 
@@ -1153,7 +1339,6 @@ class AiClient {
             .replace("```", "")
             .trim()
 
-        // 1. Try JSON object {"cards": [...]} or JSON array [...]
         try {
             val objStart = cleanedText.indexOf('{')
             val objEnd = cleanedText.lastIndexOf('}')
@@ -1213,7 +1398,6 @@ class AiClient {
             }
         } catch (_: Exception) {}
 
-        // 2. Fallback line parser if model responded with clean structured lines (e.g. "1. Term — Definition")
         val lines = cleanedText.lines()
         val proseLeadWords = setOf(
             "вопрос", "ответ", "пример", "примечание", "важно", "итог", "итак",
@@ -1398,7 +1582,6 @@ class AiClient {
     internal fun generateLocalEducationalResponse(prompt: String): String {
         val p = prompt.lowercase().trim()
 
-        // 1. Check if this is a single-term definition suggestion request from FlashcardEditor
         if (p.contains("give a concise, clear educational definition") && prompt.contains("'")) {
             val extractedTerm = prompt.substringBeforeLast("'").substringAfterLast("'").ifBlank { "Термин" }
             val termLower = extractedTerm.lowercase()
@@ -1414,7 +1597,6 @@ class AiClient {
             }
         }
 
-        // 2. Check if this is a JSON flashcard generation request from CreateModuleScreen
         if (p.contains("format your response strictly as a json array")) {
             val topic = prompt.substringAfter("about: '", "Учебная тема").substringBefore("'")
             val targetCount = prompt.substringAfter("target_count=", "")
@@ -1429,7 +1611,6 @@ class AiClient {
             }.toString()
         }
 
-        // 3. Check if this is a Magic Notes analysis request
         if (p.contains("analyze these notes:")) {
             val notesBody = prompt.substringAfter("Analyze these notes:").substringBefore("Create a brief educational summary").trim()
             val sentences = notesBody.split(Regex("[.!?\\n]+")).map { it.trim() }.filter { it.length > 10 }
@@ -1446,7 +1627,6 @@ class AiClient {
                 "- Ветровая турбина: Установка, использующая кинетическую силу ветра для выработки электроэнергии"
         }
 
-        // Extract clean user message if wrapped
         val cleanUserText = prompt
             .removePrefix("User asks:")
             .substringBefore("Provide a helpful")
@@ -1458,7 +1638,6 @@ class AiClient {
             .replace(Regex("\\s+"), " ")
             .trim()
 
-        // 4. Conversational / Dialogue handling (Greetings, Small Talk, Gratitude, Farewell)
         val greetingWords = setOf(
             "привет", "здравствуй", "здравствуйте", "приветик", "здарова", "здорово",
             "доброе утро", "добрый день", "добрый вечер", "доброй ночи",
@@ -1498,7 +1677,6 @@ class AiClient {
             return "До встречи! 👋 Желаю отличного настроения и продуктивного дня. Возвращайся в любое время!"
         }
 
-        // 5. Topic-specific rich AI Tutor responses in Markdown
         return when {
             p.contains("present perfect") || p.contains("grammar") || p.contains("грамматик") || p.contains("времен") -> {
                 "## 📘 Present Perfect (Настоящее совершенное время)\n\n" +

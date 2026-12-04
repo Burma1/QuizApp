@@ -6,6 +6,7 @@ import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxSize
@@ -73,12 +74,16 @@ import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import com.example.quizapp.data.algorithm.LearnQuestionType
 import com.example.quizapp.data.algorithm.LearnStepItem
+import com.example.quizapp.data.algorithm.ReviewIntervalFormat
 import com.example.quizapp.data.algorithm.SpacedRepetitionEngine
 import com.example.quizapp.data.locale.LocalStrings
+import com.example.quizapp.data.model.AnkiGrade
+import com.example.quizapp.data.model.AppLanguage
 import com.example.quizapp.data.model.CardMasteryStatus
 import com.example.quizapp.data.model.Flashcard
 import com.example.quizapp.data.model.LearnStudyGoal
 import com.example.quizapp.data.model.StudyModule
+import com.example.quizapp.ui.components.CardImage
 import com.example.quizapp.ui.components.DiagramIllustration
 import com.example.ui.theme.StatusLearningDark
 import com.example.ui.theme.StatusMasteredDark
@@ -89,7 +94,17 @@ fun LearnScreen(
     module: StudyModule,
     customCards: List<Flashcard>? = null,
     onBack: () -> Unit,
-    onUpdateMastery: (String, Boolean) -> Unit
+    onUpdateMastery: (String, Boolean) -> Unit,
+    /**
+     * Оценка карточки по SM-2 (Снова/Трудно/Хорошо/Легко). [baseline] — состояние карточки до ответа:
+     * от него считается уточнённая оценка. Если не задано, используется [onUpdateMastery].
+     */
+    onReviewCard: ((card: Flashcard, grade: AnkiGrade, baseline: Flashcard?) -> Unit)? = null,
+    /** Сессия ежедневного интервального повторения: карточки из разных модулей, уже упорядочены по приоритету. */
+    isDailyReview: Boolean = false,
+    /** Откуда брать неверные варианты ответа (по умолчанию — карточки [module]). */
+    distractorPool: List<Flashcard>? = null,
+    activeLanguage: AppLanguage = AppLanguage.RU
 ) {
     val s = LocalStrings.current
 
@@ -102,21 +117,20 @@ fun LearnScreen(
         return
     }
 
-    // Two study paths ("Выберите цель этого учебного сеанса"):
-    // 1. Хорошо подготовиться к экзамену (EXAM_PREP)
-    // 2. Запомнить весь материал (MEMORIZE_ALL)
-    var selectedGoal by remember { mutableStateOf(LearnStudyGoal.EXAM_PREP) }
-    var showGoalBottomSheet by remember { mutableStateOf(true) }
+    var selectedGoal by remember { mutableStateOf(if (isDailyReview) LearnStudyGoal.MEMORIZE_ALL else LearnStudyGoal.EXAM_PREP) }
+    var showGoalBottomSheet by remember { mutableStateOf(!isDailyReview) }
 
-    // Ordered cards according to Anki SM-2 & selected goal
-    var orderedDeck by remember(baseDeck, selectedGoal) {
-        mutableStateOf(SpacedRepetitionEngine.orderCardsForGoal(baseDeck, selectedGoal))
+    // В ежедневном повторении порядок уже определён приоритетом очереди — не пересортировываем.
+    val orderDeck: (LearnStudyGoal) -> List<Flashcard> = { goal ->
+        if (isDailyReview) baseDeck else SpacedRepetitionEngine.orderCardsForGoal(baseDeck, goal)
     }
 
-    // Queue of missed cards that must be repeated in the next 8-card block(s)
+    var orderedDeck by remember(baseDeck, selectedGoal) {
+        mutableStateOf(orderDeck(selectedGoal))
+    }
+
     val missedQueue = remember { mutableStateListOf<Flashcard>() }
 
-    // Initial block of up to 8 cards
     val initialBlockPair = remember(orderedDeck) {
         SpacedRepetitionEngine.buildNextBlockOf8(orderedDeck, 0, emptyList())
     }
@@ -125,10 +139,6 @@ fun LearnScreen(
     var nextUnseenCursor by remember(orderedDeck) { mutableIntStateOf(initialBlockPair.second) }
     var currentBlockNumber by remember(orderedDeck) { mutableIntStateOf(1) }
 
-    // Steps inside the current 8-card block:
-    // First: Multiple Choice (Тест-выбор) for the cards in the block
-    // Second: Written recall (Письменно на клавиатуре) for a subset of the tested cards
-    // Plus any re-queued mistakes within the block
     val blockSteps = remember(currentBlockCards, selectedGoal) {
         mutableStateListOf<LearnStepItem>().apply {
             addAll(SpacedRepetitionEngine.buildLearnStepsForBlock(currentBlockCards, selectedGoal))
@@ -149,10 +159,23 @@ fun LearnScreen(
 
     val wrongCardsInSession = remember { mutableStateListOf<Flashcard>() }
 
-    // Helper to reset and start session with a chosen study path
+    // Оценка SM-2: карточка оценивается один раз за «проход» — повторный верный ответ на неё же
+    // (например, письменный после теста) расписание не двигает; ошибка — всегда сбрасывает.
+    val gradedInSession = remember { mutableStateListOf<String>() }
+    var answerBaseline by remember { mutableStateOf<Flashcard?>(null) }
+    var ratingPending by remember { mutableStateOf(false) }
+
+    val applyGrade: (Flashcard, AnkiGrade, Flashcard?) -> Unit = { card, grade, baseline ->
+        if (onReviewCard != null) {
+            onReviewCard(card, grade, baseline)
+        } else {
+            onUpdateMastery(card.id, grade != AnkiGrade.AGAIN)
+        }
+    }
+
     val applyStudyGoalAndReset: (LearnStudyGoal) -> Unit = { newGoal ->
         selectedGoal = newGoal
-        val reordered = SpacedRepetitionEngine.orderCardsForGoal(baseDeck, newGoal)
+        val reordered = orderDeck(newGoal)
         orderedDeck = reordered
         missedQueue.clear()
         val (firstBlock, cursor) = SpacedRepetitionEngine.buildNextBlockOf8(reordered, 0, emptyList())
@@ -168,9 +191,10 @@ fun LearnScreen(
         isAnswerSubmitted = false
     }
 
-    // Advance to the next step inside the current 8-card block, or transition to the next 8-card block
     val advanceStepOrBlock: () -> Unit = {
         isAnswerSubmitted = false
+        ratingPending = false
+        answerBaseline = null
         selectedAnswer = null
         writtenInput = ""
         manualModeOverride = null
@@ -178,16 +202,14 @@ fun LearnScreen(
         if (currentStepIndex < blockSteps.size - 1) {
             currentStepIndex++
         } else {
-            // Current 8-card block (both MC + Written stages) is finished!
-            // Load the next block of 8 cards (including any missed cards so user repeats them)
             if (nextUnseenCursor < orderedDeck.size || missedQueue.isNotEmpty()) {
                 val (nextBlock, newCursor) = SpacedRepetitionEngine.buildNextBlockOf8(
                     allOrderedCards = orderedDeck,
                     startIndex = nextUnseenCursor,
                     missedQueue = missedQueue.toList()
                 )
-                val pulledIds = nextBlock.map { it.id }.toSet()
-                missedQueue.removeAll { it.id in pulledIds }
+                val pulledKeys = nextBlock.map { it.sessionKey }.toSet()
+                missedQueue.removeAll { it.sessionKey in pulledKeys }
 
                 if (nextBlock.isNotEmpty()) {
                     currentBlockCards = nextBlock
@@ -209,53 +231,72 @@ fun LearnScreen(
         ?: LearnStepItem(currentBlockCards.first(), LearnQuestionType.MULTIPLE_CHOICE)
     val currentCard = currentStepItem.card
     val effectiveQuestionType = manualModeOverride ?: currentStepItem.questionType
-    val isWrittenMode = effectiveQuestionType == LearnQuestionType.WRITTEN
+    val isWrittenMode = effectiveQuestionType == LearnQuestionType.WRITTEN && currentCard.term.isNotBlank()
 
-    val options = remember(currentStepIndex, currentBlockNumber, currentCard.id, module.cards.size) {
-        val allCards = module.cards
+    val options = remember(currentStepIndex, currentBlockNumber, currentCard.sessionKey, module.cards.size, distractorPool?.size) {
+        // В общем повторении неверные варианты берём из модуля текущей карточки (правдоподобнее),
+        // а если там мало карточек — из всего пула.
+        val allCards = if (distractorPool != null) {
+            val sameModule = distractorPool.filter { it.moduleId == currentCard.moduleId }
+            if (sameModule.size >= 4) sameModule else distractorPool
+        } else {
+            module.cards
+        }
         val wrongAnswers = mutableSetOf<String>()
         if (allCards.size <= 4) {
-            allCards.filter { it.id != currentCard.id }.forEach { wrongAnswers.add(it.term) }
+            allCards.filter { it.sessionKey != currentCard.sessionKey && it.termText.isNotBlank() }.forEach { wrongAnswers.add(it.termText) }
         } else {
             var attempts = 0
             while (wrongAnswers.size < 3 && attempts < 25) {
                 val candidate = allCards[kotlin.random.Random.nextInt(allCards.size)]
-                if (candidate.id != currentCard.id && candidate.term != currentCard.term) {
-                    wrongAnswers.add(candidate.term)
+                if (candidate.sessionKey != currentCard.sessionKey && candidate.termText != currentCard.termText && candidate.termText.isNotBlank()) {
+                    wrongAnswers.add(candidate.termText)
                 }
                 attempts++
             }
             if (wrongAnswers.size < 3) {
                 for (c in allCards) {
                     if (wrongAnswers.size >= 3) break
-                    if (c.id != currentCard.id && c.term != currentCard.term) {
-                        wrongAnswers.add(c.term)
+                    if (c.sessionKey != currentCard.sessionKey && c.termText != currentCard.termText && c.termText.isNotBlank()) {
+                        wrongAnswers.add(c.termText)
                     }
                 }
             }
         }
-        (wrongAnswers.toList() + currentCard.term).shuffled()
+        (wrongAnswers.toList() + currentCard.termText).shuffled()
     }
 
     val recordAnswer: (Boolean) -> Unit = { isCorrect ->
         lastSubmittedCorrect = isCorrect
         totalAttempted++
+        // Состояние карточки ДО этого ответа — от него считается и первичная, и уточнённая оценка.
+        val cardBeforeAnswer = module.cards.find { it.sessionKey == currentCard.sessionKey } ?: currentCard
         if (isCorrect) {
             correctCount++
             // If user answered correctly on a written question or non-retry, remove from session wrong list
             if (isWrittenMode || !currentStepItem.isRetryInBlock) {
-                wrongCardsInSession.removeAll { it.id == currentCard.id }
+                wrongCardsInSession.removeAll { it.sessionKey == currentCard.sessionKey }
+            }
+            if (currentCard.sessionKey !in gradedInSession) {
+                // Верный ответ сразу сохраняется как GOOD; пользователь может уточнить оценку кнопками ниже.
+                answerBaseline = cardBeforeAnswer
+                applyGrade(currentCard, AnkiGrade.GOOD, null)
+                gradedInSession.add(currentCard.sessionKey)
+                ratingPending = true
+            } else {
+                answerBaseline = null
+                ratingPending = false
             }
         } else {
-            if (wrongCardsInSession.none { it.id == currentCard.id }) {
+            if (wrongCardsInSession.none { it.sessionKey == currentCard.sessionKey }) {
                 wrongCardsInSession.add(currentCard)
             }
             // Add to missedQueue so it is guaranteed to appear again in the next 8-card block
-            if (missedQueue.none { it.id == currentCard.id }) {
+            if (missedQueue.none { it.sessionKey == currentCard.sessionKey }) {
                 missedQueue.add(currentCard)
             }
             // Also re-queue once at the end of the current block if not already retried in this block
-            if (!currentStepItem.isRetryInBlock && blockSteps.count { it.card.id == currentCard.id && it.isRetryInBlock } == 0) {
+            if (!currentStepItem.isRetryInBlock && blockSteps.count { it.card.sessionKey == currentCard.sessionKey && it.isRetryInBlock } == 0) {
                 blockSteps.add(
                     LearnStepItem(
                         card = currentCard,
@@ -264,26 +305,55 @@ fun LearnScreen(
                     )
                 )
             }
+            // Ошибка: AGAIN — повторения и прежний интервал сбрасываются, карточка уходит на короткое повторное изучение.
+            answerBaseline = cardBeforeAnswer
+            applyGrade(currentCard, AnkiGrade.AGAIN, null)
+            gradedInSession.remove(currentCard.sessionKey)
+            ratingPending = false
         }
-        onUpdateMastery(currentCard.id, isCorrect)
     }
 
     val overrideWrittenAsCorrect: () -> Unit = {
         if (isAnswerSubmitted && !lastSubmittedCorrect) {
             lastSubmittedCorrect = true
             correctCount++
-            wrongCardsInSession.removeAll { it.id == currentCard.id }
-            missedQueue.removeAll { it.id == currentCard.id }
+            wrongCardsInSession.removeAll { it.sessionKey == currentCard.sessionKey }
+            missedQueue.removeAll { it.sessionKey == currentCard.sessionKey }
             val retryIndex = blockSteps.indexOfLast {
-                it.card.id == currentCard.id && it.isRetryInBlock
+                it.card.sessionKey == currentCard.sessionKey && it.isRetryInBlock
             }
             if (retryIndex > currentStepIndex) {
                 blockSteps.removeAt(retryIndex)
             }
-            // Restore and increment mastery after previous false record
-            onUpdateMastery(currentCard.id, true)
-            onUpdateMastery(currentCard.id, true)
+            // Переоценка от состояния ДО ошибочного ответа: ложный AGAIN (lapse, сброс интервала) отменяется целиком.
+            applyGrade(currentCard, AnkiGrade.GOOD, answerBaseline)
+            gradedInSession.add(currentCard.sessionKey)
+            ratingPending = true
         }
+    }
+
+    // Оценка «как легко вспомнили» после верного ответа: уточняет первичный GOOD, считая от состояния до ответа.
+    val rateRecalled: (AnkiGrade) -> Unit = { grade ->
+        if (grade != AnkiGrade.GOOD) {
+            applyGrade(currentCard, grade, answerBaseline)
+        }
+        if (grade == AnkiGrade.AGAIN) {
+            if (correctCount > 0) correctCount--
+            if (wrongCardsInSession.none { it.sessionKey == currentCard.sessionKey }) wrongCardsInSession.add(currentCard)
+            if (missedQueue.none { it.sessionKey == currentCard.sessionKey }) missedQueue.add(currentCard)
+            if (!currentStepItem.isRetryInBlock && blockSteps.count { it.card.sessionKey == currentCard.sessionKey && it.isRetryInBlock } == 0) {
+                blockSteps.add(
+                    LearnStepItem(
+                        card = currentCard,
+                        questionType = LearnQuestionType.MULTIPLE_CHOICE,
+                        isRetryInBlock = true
+                    )
+                )
+            }
+            gradedInSession.remove(currentCard.sessionKey)
+        }
+        ratingPending = false
+        advanceStepOrBlock()
     }
 
     val remainingDeckCount = (orderedDeck.size - nextUnseenCursor).coerceAtLeast(0) + missedQueue.size
@@ -299,7 +369,7 @@ fun LearnScreen(
                     ) {
                         Column(modifier = Modifier.weight(1f, fill = false)) {
                             Text(
-                                text = "${s.learnMode} • Блок $currentBlockNumber",
+                                text = "${if (isDailyReview) s.reviewSessionTitle else s.learnMode} • Блок $currentBlockNumber",
                                 style = MaterialTheme.typography.titleMedium,
                                 fontWeight = FontWeight.Bold,
                                 color = MaterialTheme.colorScheme.onBackground,
@@ -307,7 +377,9 @@ fun LearnScreen(
                                 overflow = TextOverflow.Ellipsis
                             )
                             Text(
-                                text = if (selectedGoal == LearnStudyGoal.EXAM_PREP) {
+                                text = if (isDailyReview) {
+                                    s.needsReviewTitle
+                                } else if (selectedGoal == LearnStudyGoal.EXAM_PREP) {
                                     "Подготовка к экзамену"
                                 } else {
                                     "Запомнить весь материал (Anki)"
@@ -331,6 +403,7 @@ fun LearnScreen(
                                     selectedAnswer = null
                                     writtenInput = ""
                                     isAnswerSubmitted = false
+                                    ratingPending = false
                                 }
                                 .testTag("toggle_learn_mode_chip")
                         ) {
@@ -398,14 +471,12 @@ fun LearnScreen(
                 .verticalScroll(rememberScrollState()),
             verticalArrangement = Arrangement.spacedBy(14.dp)
         ) {
-            // Segmented progress bar matching screenshot (Left circle counter, segmented pills, Right total counter)
             LearnSegmentedHeaderBar(
                 completedInBlock = currentStepIndex,
                 totalStepsInBlock = blockSteps.size.coerceAtLeast(1),
                 remainingTotalCards = (blockSteps.size - currentStepIndex).coerceAtLeast(0) + remainingDeckCount
             )
 
-            // Block & Stage info pill
             Row(
                 modifier = Modifier
                     .fillMaxWidth()
@@ -443,7 +514,6 @@ fun LearnScreen(
                 }
             }
 
-            // Prompt Card (MD3 Surface Container)
             Card(
                 modifier = Modifier
                     .fillMaxWidth()
@@ -470,7 +540,7 @@ fun LearnScreen(
                             color = MaterialTheme.colorScheme.primary
                         )
 
-                        val liveCard = module.cards.find { it.id == currentCard.id } ?: currentCard
+                        val liveCard = module.cards.find { it.sessionKey == currentCard.sessionKey } ?: currentCard
                         val (statusLabel, statusColor) = when (liveCard.status) {
                             CardMasteryStatus.MASTERED -> s.masteredLabel to StatusMasteredDark
                             CardMasteryStatus.LEARNING -> s.learningLabel to StatusLearningDark
@@ -498,12 +568,24 @@ fun LearnScreen(
                         DiagramIllustration(diagramType = currentCard.diagramType)
                     }
 
-                    Text(
-                        text = currentCard.definition,
-                        style = MaterialTheme.typography.titleLarge,
-                        fontWeight = FontWeight.Bold,
-                        color = MaterialTheme.colorScheme.onSurface
-                    )
+                    if (currentCard.hasImage) {
+                        CardImage(
+                            imagePath = currentCard.imagePath,
+                            allowFullscreen = true,
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .height(180.dp)
+                        )
+                    }
+
+                    if (currentCard.definition.isNotBlank()) {
+                        Text(
+                            text = currentCard.definition,
+                            style = MaterialTheme.typography.titleLarge,
+                            fontWeight = FontWeight.Bold,
+                            color = MaterialTheme.colorScheme.onSurface
+                        )
+                    }
                 }
             }
 
@@ -524,7 +606,7 @@ fun LearnScreen(
                 ) {
                     options.forEachIndexed { index, optionText ->
                         val isSelected = selectedAnswer == optionText
-                        val isCorrectOption = optionText == currentCard.term
+                        val isCorrectOption = optionText == currentCard.termText
 
                         val borderColor = when {
                             !isAnswerSubmitted && isSelected -> MaterialTheme.colorScheme.primary
@@ -545,7 +627,7 @@ fun LearnScreen(
                                 .clickable(enabled = !isAnswerSubmitted) {
                                     selectedAnswer = optionText
                                     isAnswerSubmitted = true
-                                    val correct = optionText == currentCard.term
+                                    val correct = optionText == currentCard.termText
                                     recordAnswer(correct)
                                 }
                                 .testTag("learn_option_$index"),
@@ -589,7 +671,6 @@ fun LearnScreen(
                     }
                 }
             } else {
-                // Written Answer Mode (Письменный ввод на клавиатуре для закрепления слов из теста)
                 Column(
                     modifier = Modifier
                         .fillMaxWidth()
@@ -681,7 +762,7 @@ fun LearnScreen(
                                 if (!lastSubmittedCorrect) {
                                     Spacer(modifier = Modifier.height(4.dp))
                                     Text(
-                                        text = "${s.correctAnswerIs}: ${currentCard.term}",
+                                        text = "${s.correctAnswerIs}: ${currentCard.termText}",
                                         style = MaterialTheme.typography.bodyMedium,
                                         color = MaterialTheme.colorScheme.onSurface
                                     )
@@ -715,7 +796,74 @@ fun LearnScreen(
                 }
             }
 
-            if (isAnswerSubmitted) {
+            if (isAnswerSubmitted && ratingPending && lastSubmittedCorrect) {
+                // Предпросмотр интервалов считается один раз на вопрос, а не при каждой перерисовке.
+                val gradePreview = remember(currentCard.sessionKey, currentStepIndex, currentBlockNumber, answerBaseline) {
+                    val now = System.currentTimeMillis()
+                    val base = answerBaseline ?: currentCard
+                    listOf(AnkiGrade.AGAIN, AnkiGrade.HARD, AnkiGrade.GOOD, AnkiGrade.EASY).map { g ->
+                        g to ReviewIntervalFormat.format(SpacedRepetitionEngine.previewDelayMs(base, g, now), activeLanguage)
+                    }
+                }
+                Column(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .padding(horizontal = 16.dp, vertical = 8.dp),
+                    verticalArrangement = Arrangement.spacedBy(8.dp)
+                ) {
+                    Text(
+                        text = s.reviewHowEasy,
+                        style = MaterialTheme.typography.labelLarge,
+                        fontWeight = FontWeight.SemiBold,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant
+                    )
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.spacedBy(6.dp)
+                    ) {
+                        gradePreview.forEach { (grade, intervalLabel) ->
+                            val gradeTitle = when (grade) {
+                                AnkiGrade.AGAIN -> s.gradeAgainLabel
+                                AnkiGrade.HARD -> s.gradeHardLabel
+                                AnkiGrade.GOOD -> s.gradeGoodLabel
+                                AnkiGrade.EASY -> s.gradeEasyLabel
+                            }
+                            val isDefault = grade == AnkiGrade.GOOD
+                            val gradeColor = when (grade) {
+                                AnkiGrade.AGAIN -> MaterialTheme.colorScheme.error
+                                AnkiGrade.HARD -> MaterialTheme.colorScheme.tertiary
+                                AnkiGrade.GOOD -> MaterialTheme.colorScheme.primary
+                                AnkiGrade.EASY -> StatusMasteredDark
+                            }
+                            OutlinedButton(
+                                onClick = { rateRecalled(grade) },
+                                modifier = Modifier
+                                    .weight(1f)
+                                    .testTag("grade_${grade.name.lowercase()}_button"),
+                                shape = RoundedCornerShape(14.dp),
+                                contentPadding = PaddingValues(horizontal = 2.dp, vertical = 8.dp),
+                                border = BorderStroke(if (isDefault) 2.dp else 1.dp, gradeColor),
+                                colors = ButtonDefaults.outlinedButtonColors(contentColor = gradeColor)
+                            ) {
+                                Column(horizontalAlignment = Alignment.CenterHorizontally) {
+                                    Text(
+                                        text = gradeTitle,
+                                        style = MaterialTheme.typography.labelMedium,
+                                        fontWeight = FontWeight.Bold,
+                                        maxLines = 1,
+                                        overflow = TextOverflow.Ellipsis
+                                    )
+                                    Text(
+                                        text = intervalLabel,
+                                        style = MaterialTheme.typography.labelSmall,
+                                        maxLines = 1
+                                    )
+                                }
+                            }
+                        }
+                    }
+                }
+            } else if (isAnswerSubmitted) {
                 val isLastStepOfBlock = currentStepIndex >= blockSteps.size - 1
                 val hasMoreBlocks = nextUnseenCursor < orderedDeck.size || missedQueue.isNotEmpty()
                 val buttonLabel = if (isLastStepOfBlock && hasMoreBlocks) {
@@ -743,7 +891,6 @@ fun LearnScreen(
         }
     }
 
-    // Bottom Sheet: "Выберите цель этого учебного сеанса" (matching attached screenshot in our app's dark green MD3 theme)
     if (showGoalBottomSheet) {
         val sheetState = rememberModalBottomSheetState(skipPartiallyExpanded = true)
         var pendingGoal by remember(selectedGoal) { mutableStateOf(selectedGoal) }
@@ -781,7 +928,6 @@ fun LearnScreen(
                     modifier = Modifier.padding(vertical = 4.dp)
                 )
 
-                // Option 1: Хорошо подготовиться к экзамену
                 val isExamSelected = pendingGoal == LearnStudyGoal.EXAM_PREP
                 Surface(
                     onClick = { pendingGoal = LearnStudyGoal.EXAM_PREP },
@@ -825,7 +971,6 @@ fun LearnScreen(
                             )
                         }
 
-                        // Lightning + Clock badge icon matching screenshot
                         Box(
                             contentAlignment = Alignment.Center,
                             modifier = Modifier.size(44.dp)
@@ -856,7 +1001,6 @@ fun LearnScreen(
                     }
                 }
 
-                // Option 2: Запомнить весь материал
                 val isMemorizeSelected = pendingGoal == LearnStudyGoal.MEMORIZE_ALL
                 Surface(
                     onClick = { pendingGoal = LearnStudyGoal.MEMORIZE_ALL },
@@ -900,7 +1044,6 @@ fun LearnScreen(
                             )
                         }
 
-                        // Document + Star badge icon matching screenshot
                         Box(
                             contentAlignment = Alignment.Center,
                             modifier = Modifier.size(44.dp)
@@ -933,7 +1076,6 @@ fun LearnScreen(
 
                 Spacer(modifier = Modifier.height(6.dp))
 
-                // Bottom CTA Button: "Перейти в режим заучивания"
                 Button(
                     onClick = {
                         applyStudyGoalAndReset(pendingGoal)
@@ -1062,7 +1204,6 @@ private fun LearnSegmentedHeaderBar(
         verticalAlignment = Alignment.CenterVertically,
         horizontalArrangement = Arrangement.spacedBy(8.dp)
     ) {
-        // Left green circle with completed count in current block
         Surface(
             shape = CircleShape,
             color = MaterialTheme.colorScheme.primaryContainer,
@@ -1079,7 +1220,6 @@ private fun LearnSegmentedHeaderBar(
             }
         }
 
-        // Segmented pills (like in screenshot)
         Row(
             modifier = Modifier.weight(1f),
             horizontalArrangement = Arrangement.spacedBy(6.dp),
@@ -1106,7 +1246,6 @@ private fun LearnSegmentedHeaderBar(
             }
         }
 
-        // Right circle/pill with remaining total count
         Surface(
             shape = CircleShape,
             color = MaterialTheme.colorScheme.surfaceContainerHighest,

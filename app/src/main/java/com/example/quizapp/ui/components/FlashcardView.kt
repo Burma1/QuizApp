@@ -17,9 +17,12 @@ import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.offset
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
+import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.verticalScroll
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.filled.VolumeUp
@@ -74,6 +77,10 @@ fun FlashcardView(
     val s = LocalStrings.current
     val coroutineScope = rememberCoroutineScope()
     var showHint by remember(card.id) { mutableStateOf(false) }
+    // Картинка считается только если файл реально на месте — иначе карточка остаётся обычной текстовой.
+    val hasImage = rememberCardImageFile(card.imagePath) != null
+    val showFrontImage = hasImage && !card.imageOnBack
+    val showBackImage = hasImage && card.imageOnBack
     val dragOffsetX = remember { Animatable(0f) }
     var isSwipingOut by remember { mutableStateOf(false) }
 
@@ -179,13 +186,11 @@ fun FlashcardView(
             border = borderStroke
         ) {
             if (rotation <= 90f) {
-                // FRONT SIDE (TERM)
                 Box(
                     modifier = Modifier
                         .fillMaxSize()
                         .padding(24.dp)
                 ) {
-                    // Top Row: Term Badge + Actions
                     Row(
                         modifier = Modifier
                             .fillMaxWidth()
@@ -258,17 +263,68 @@ fun FlashcardView(
                                     )
                                 }
                             }
-                            TtsSpeakButton(
-                                onClick = { onSpeak(card.term) },
-                                onLongClick = { onLongPressSpeak?.invoke(card.term) },
-                                tint = MaterialTheme.colorScheme.primary,
-                                contentDescriptionText = "Speak Term",
-                                modifier = Modifier.testTag("tts_front_button")
-                            )
+                            if (card.term.isNotBlank()) {
+                                TtsSpeakButton(
+                                    onClick = { onSpeak(card.term) },
+                                    onLongClick = { onLongPressSpeak?.invoke(card.term) },
+                                    tint = MaterialTheme.colorScheme.primary,
+                                    contentDescriptionText = "Speak Term",
+                                    modifier = Modifier.testTag("tts_front_button")
+                                )
+                            }
                         }
                     }
 
-                    // Center Content: Diagram + Term
+                    if (showFrontImage) {
+                        Column(
+                            modifier = Modifier
+                                .fillMaxSize()
+                                .padding(top = 56.dp, bottom = 30.dp),
+                            horizontalAlignment = Alignment.CenterHorizontally
+                        ) {
+                            CardImage(
+                                imagePath = card.imagePath,
+                                contentDescription = card.term,
+                                allowFullscreen = true,
+                                modifier = Modifier
+                                    .weight(1f)
+                                    .fillMaxWidth()
+                                    .heightIn(min = 96.dp)
+                            )
+                            Spacer(modifier = Modifier.height(12.dp))
+                            Column(
+                                modifier = Modifier
+                                    .heightIn(max = 132.dp)
+                                    .verticalScroll(rememberScrollState()),
+                                horizontalAlignment = Alignment.CenterHorizontally
+                            ) {
+                                if (card.term.isNotBlank()) {
+                                    Text(
+                                        text = card.term,
+                                        style = MaterialTheme.typography.titleLarge,
+                                        fontWeight = FontWeight.Bold,
+                                        color = MaterialTheme.colorScheme.onSurface,
+                                        textAlign = TextAlign.Center
+                                    )
+                                }
+                                if (showHint && !card.exampleSentence.isNullOrBlank()) {
+                                    Spacer(modifier = Modifier.height(10.dp))
+                                    Surface(
+                                        shape = RoundedCornerShape(12.dp),
+                                        color = MaterialTheme.colorScheme.secondaryContainer
+                                    ) {
+                                        Text(
+                                            text = "💡 ${card.exampleSentence}",
+                                            style = MaterialTheme.typography.bodyMedium,
+                                            color = MaterialTheme.colorScheme.onSecondaryContainer,
+                                            textAlign = TextAlign.Center,
+                                            modifier = Modifier.padding(horizontal = 14.dp, vertical = 8.dp)
+                                        )
+                                    }
+                                }
+                            }
+                        }
+                    } else {
                     Column(
                         modifier = Modifier
                             .fillMaxWidth()
@@ -312,7 +368,8 @@ fun FlashcardView(
                         }
                     }
 
-                    // Bottom Flip Hint
+                    }
+
                     Row(
                         modifier = Modifier.align(Alignment.BottomCenter),
                         verticalAlignment = Alignment.CenterVertically,
@@ -332,7 +389,7 @@ fun FlashcardView(
                     }
                 }
             } else {
-                // BACK SIDE (DEFINITION) - Mirrored horizontally to compensate for 180deg Y rotation
+                // Mirrored horizontally to compensate for 180deg Y rotation
                 Box(
                     modifier = Modifier
                         .fillMaxSize()
@@ -372,16 +429,68 @@ fun FlashcardView(
                                     )
                                 }
                             }
-                            TtsSpeakButton(
-                                onClick = { onSpeak(card.definition) },
-                                onLongClick = { onLongPressSpeak?.invoke(card.definition) },
-                                tint = MaterialTheme.colorScheme.tertiary,
-                                contentDescriptionText = "Speak Definition",
-                                modifier = Modifier.testTag("tts_back_button")
-                            )
+                            if (card.definition.isNotBlank()) {
+                                TtsSpeakButton(
+                                    onClick = { onSpeak(card.definition) },
+                                    onLongClick = { onLongPressSpeak?.invoke(card.definition) },
+                                    tint = MaterialTheme.colorScheme.tertiary,
+                                    contentDescriptionText = "Speak Definition",
+                                    modifier = Modifier.testTag("tts_back_button")
+                                )
+                            }
                         }
                     }
 
+                    if (showBackImage) {
+                        Column(
+                            modifier = Modifier
+                                .fillMaxSize()
+                                .padding(top = 56.dp, bottom = 30.dp),
+                            horizontalAlignment = Alignment.CenterHorizontally
+                        ) {
+                            CardImage(
+                                imagePath = card.imagePath,
+                                contentDescription = card.term,
+                                allowFullscreen = true,
+                                modifier = Modifier
+                                    .weight(1f)
+                                    .fillMaxWidth()
+                                    .heightIn(min = 96.dp)
+                            )
+                            Spacer(modifier = Modifier.height(12.dp))
+                            Column(
+                                modifier = Modifier
+                                    .heightIn(max = 132.dp)
+                                    .verticalScroll(rememberScrollState()),
+                                horizontalAlignment = Alignment.CenterHorizontally
+                            ) {
+                                if (card.definition.isNotBlank()) {
+                                    Text(
+                                        text = card.definition,
+                                        style = MaterialTheme.typography.titleMedium,
+                                        fontWeight = FontWeight.SemiBold,
+                                        color = MaterialTheme.colorScheme.onSurface,
+                                        textAlign = TextAlign.Center
+                                    )
+                                }
+                                if (!card.exampleSentence.isNullOrBlank()) {
+                                    Spacer(modifier = Modifier.height(10.dp))
+                                    Surface(
+                                        shape = RoundedCornerShape(14.dp),
+                                        color = MaterialTheme.colorScheme.surfaceContainerHighest
+                                    ) {
+                                        Text(
+                                            text = "Пример: ${card.exampleSentence}",
+                                            style = MaterialTheme.typography.bodyMedium,
+                                            color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                            textAlign = TextAlign.Center,
+                                            modifier = Modifier.padding(12.dp)
+                                        )
+                                    }
+                                }
+                            }
+                        }
+                    } else {
                     Column(
                         modifier = Modifier
                             .fillMaxWidth()
@@ -411,6 +520,8 @@ fun FlashcardView(
                                 )
                             }
                         }
+                    }
+
                     }
 
                     Row(

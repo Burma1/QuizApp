@@ -1,7 +1,6 @@
 package com.example.quizapp.data.algorithm
 
 import com.example.quizapp.data.model.AnkiGrade
-import com.example.quizapp.data.model.CardMasteryStatus
 import com.example.quizapp.data.model.Flashcard
 import com.example.quizapp.data.model.LearnStudyGoal
 import kotlin.math.max
@@ -32,80 +31,160 @@ data class LearnStepItem(
 object SpacedRepetitionEngine {
 
     const val BLOCK_SIZE = 8
-    private const val MIN_EASE_FACTOR = 1.3f
-    private const val DAY_MS = 24 * 60 * 60 * 1000L
-    private const val MINUTE_MS = 60 * 1000L
+    const val MIN_EASE_FACTOR = 1.3f
+    const val DEFAULT_EASE_FACTOR = 2.5f
+    /** Верхняя граница интервала (100 лет) — защита от переполнения и «вечных» карточек. */
+    const val MAX_INTERVAL_DAYS = 36_500
+    /** Через сколько минут после AGAIN карточка снова становится «просроченной» (повторное изучение). */
+    const val RELEARN_DELAY_MINUTES = 10
+    const val DAY_MS = 24 * 60 * 60 * 1000L
+    const val MINUTE_MS = 60 * 1000L
+
+    /**
+     * Приводит SM-2-поля карточки к допустимым значениям (старые данные, импорт, ручная правка JSON):
+     * - easeFactor: NaN/∞/меньше минимума → в допустимый диапазон;
+     * - intervalDays, repetitions, lapses, reviewCount: не отрицательные, интервал не больше [MAX_INTERVAL_DAYS];
+     * - nextReviewTimestamp: отрицательное значение → 0 («расписания нет»).
+     *
+     * Прогресс НЕ сбрасывается, а нулевое расписание (nextReviewTimestamp == 0) НЕ заменяется
+     * выдуманной датой: у старых карточек просто нет расписания, и они не считаются просроченными,
+     * пока пользователь не оценит их в первый раз.
+     */
+    fun sanitize(card: Flashcard): Flashcard {
+        val ease = when {
+            card.easeFactor.isNaN() || card.easeFactor.isInfinite() -> DEFAULT_EASE_FACTOR
+            card.easeFactor < MIN_EASE_FACTOR -> MIN_EASE_FACTOR
+            else -> card.easeFactor
+        }
+        val interval = card.intervalDays.coerceIn(0, MAX_INTERVAL_DAYS)
+        val reps = card.repetitions.coerceAtLeast(0)
+        val lapses = card.lapses.coerceAtLeast(0)
+        val reviewCount = card.reviewCount.coerceAtLeast(0)
+        val next = card.nextReviewTimestamp.coerceAtLeast(0L)
+        val last = card.lastStudiedTimestamp.coerceAtLeast(0L)
+        val unchanged = ease == card.easeFactor && interval == card.intervalDays && reps == card.repetitions &&
+            lapses == card.lapses && reviewCount == card.reviewCount && next == card.nextReviewTimestamp &&
+            last == card.lastStudiedTimestamp
+        return if (unchanged) card else card.copy(
+            easeFactor = ease,
+            intervalDays = interval,
+            repetitions = reps,
+            lapses = lapses,
+            reviewCount = reviewCount,
+            nextReviewTimestamp = next,
+            lastStudiedTimestamp = last
+        )
+    }
 
     /**
      * Updates a card according to the Anki SM-2 spaced repetition algorithm.
+     *
+     * - AGAIN: забыли. Повторения обнуляются, прежний интервал НЕ сохраняется (intervalDays = 0),
+     *   lapses + 1, ease −0.20 (повторный AGAIN на шаге повторного изучения lapse и ease не меняет), карточка уходит на повторное изучение с коротким шагом
+     *   ([RELEARN_DELAY_MINUTES] мин), masteryScore = 0 — «забытая» карточка не остаётся MASTERED.
+     * - HARD: вспомнили с трудом. Интервал растёт медленнее (×1.2), ease −0.14.
+     * - GOOD: стандартный рост (×ease), ease без изменений.
+     * - EASY: быстрый рост (×ease×1.3), ease +0.10.
+     *
+     * Для первых двух успешных повторений используются фиксированные шаги (GOOD: 1 → 4 дня,
+     * HARD: 1 → 3 дня, EASY: 3 → 6 дней). Успешный ответ всегда даёт интервал минимум 1 день
+     * и строго больше предыдущего (на стадии ≥ 3 повторений).
      */
     fun applyAnkiReview(
         card: Flashcard,
         grade: AnkiGrade,
         nowMs: Long = System.currentTimeMillis()
     ): Flashcard {
+        val base = sanitize(card)
+        val now = nowMs.coerceAtLeast(0L)
         val q = grade.quality
         return if (q < 3) {
-            // Card forgotten / Again -> reset repetitions, reduce easeFactor, schedule immediate re-learning
-            val newEase = max(MIN_EASE_FACTOR, card.easeFactor - 0.20f)
-            card.copy(
+            // Карточка уже на шаге повторного изучения (после предыдущего AGAIN): повторная ошибка
+            // продлевает шаг, но не штрафует Ease Factor и не добавляет lapse второй раз — иначе
+            // одна забытая карточка за сеанс (тест → письмо → повтор) получила бы несколько lapses.
+            val alreadyRelearning = base.needsReview && base.repetitions == 0 && base.intervalDays == 0
+            val newEase = if (alreadyRelearning) base.easeFactor else max(MIN_EASE_FACTOR, base.easeFactor - 0.20f)
+            base.copy(
                 masteryScore = 0,
                 isMastered = false,
                 needsReview = true,
-                reviewCount = card.reviewCount + 1,
-                lastStudiedTimestamp = nowMs,
+                reviewCount = base.reviewCount + 1,
+                lastStudiedTimestamp = now,
                 easeFactor = newEase,
                 intervalDays = 0,
                 repetitions = 0,
-                lapses = card.lapses + 1,
-                nextReviewTimestamp = nowMs + 10 * MINUTE_MS
+                lapses = if (alreadyRelearning) base.lapses else base.lapses + 1,
+                nextReviewTimestamp = now + RELEARN_DELAY_MINUTES * MINUTE_MS
             )
         } else {
-            // Successful recall (HARD = 3, GOOD = 4, EASY = 5)
-            val newReps = card.repetitions + 1
-            val newInterval = when (newReps) {
+            val newReps = base.repetitions + 1
+            val prevInterval = base.intervalDays.coerceAtLeast(1)
+            val rawInterval = when (newReps) {
                 1 -> if (grade == AnkiGrade.EASY) 3 else 1
-                2 -> if (grade == AnkiGrade.EASY) 6 else 4
+                2 -> when (grade) {
+                    AnkiGrade.EASY -> 6
+                    AnkiGrade.HARD -> 3
+                    else -> 4
+                }
                 else -> {
                     val multiplier = when (grade) {
                         AnkiGrade.HARD -> 1.2f
-                        AnkiGrade.GOOD -> card.easeFactor
-                        AnkiGrade.EASY -> card.easeFactor * 1.3f
+                        AnkiGrade.GOOD -> base.easeFactor
+                        AnkiGrade.EASY -> base.easeFactor * 1.3f
                         AnkiGrade.AGAIN -> 1.0f
                     }
-                    max(1, (card.intervalDays.coerceAtLeast(1) * multiplier).roundToInt())
+                    // Интервал после успешного ответа должен расти, а не «стоять на месте» из-за округления.
+                    max(prevInterval + 1, (prevInterval * multiplier).roundToInt())
                 }
             }
+            val newInterval = rawInterval.coerceIn(1, MAX_INTERVAL_DAYS)
             val efDelta = (0.1f - (5 - q) * (0.08f + (5 - q) * 0.02f))
-            val newEase = max(MIN_EASE_FACTOR, card.easeFactor + efDelta)
+            val newEase = max(MIN_EASE_FACTOR, base.easeFactor + efDelta)
             val scoreIncrement = if (grade == AnkiGrade.EASY) 2 else 1
-            val newScore = (card.masteryScore + scoreIncrement).coerceAtMost(2)
+            val newScore = (base.masteryScore + scoreIncrement).coerceAtMost(2)
 
-            card.copy(
+            base.copy(
                 masteryScore = newScore,
                 isMastered = newScore >= 2,
                 needsReview = false,
-                reviewCount = card.reviewCount + 1,
-                lastStudiedTimestamp = nowMs,
+                reviewCount = base.reviewCount + 1,
+                lastStudiedTimestamp = now,
                 easeFactor = newEase,
                 intervalDays = newInterval,
                 repetitions = newReps,
-                nextReviewTimestamp = nowMs + newInterval * DAY_MS
+                nextReviewTimestamp = now + newInterval * DAY_MS
             )
         }
     }
 
     /**
-     * Prioritizes cards for study according to the selected LearnStudyGoal and Anki SM-2 state:
-     * - EXAM_PREP: Prioritizes cards with lapses/needsReview, then NOT_STUDIED, then LEARNING, then lowest easeFactor.
-     * - MEMORIZE_ALL: Orders all cards systematically starting with NOT_STUDIED -> LEARNING -> due reviews -> MASTERED.
+     * Через сколько миллисекунд карточка снова появится в очереди, если оценить её [grade] прямо сейчас.
+     * Нужен для подписей на кнопках оценки («10 мин», «1 д», «4 д»…); сама карточка не изменяется.
      */
-    fun orderCardsForGoal(cards: List<Flashcard>, goal: LearnStudyGoal): List<Flashcard> {
+    fun previewDelayMs(card: Flashcard, grade: AnkiGrade, nowMs: Long = System.currentTimeMillis()): Long {
+        val reviewed = applyAnkiReview(card, grade, nowMs)
+        return (reviewed.nextReviewTimestamp - nowMs).coerceAtLeast(0L)
+    }
+
+    /**
+     * Prioritizes cards for study according to the selected LearnStudyGoal and Anki SM-2 state:
+     * - EXAM_PREP: сначала карточки с наступившим сроком повторения, затем lapses/needsReview,
+     *   NOT_STUDIED, LEARNING и самый низкий easeFactor.
+     * - MEMORIZE_ALL: NEW -> LEARNING -> DUE (срок повторения наступил) -> остальные, по ближайшему сроку.
+     *
+     * [nowMs] нужен, чтобы порядок не зависел от «скрытых» часов и проверялся в тестах.
+     */
+    fun orderCardsForGoal(
+        cards: List<Flashcard>,
+        goal: LearnStudyGoal,
+        nowMs: Long = System.currentTimeMillis()
+    ): List<Flashcard> {
         if (cards.isEmpty()) return emptyList()
         return when (goal) {
             LearnStudyGoal.EXAM_PREP -> {
                 cards.sortedWith(
-                    compareByDescending<Flashcard> { it.needsReview }
+                    compareByDescending<Flashcard> { ReviewQueue.isDue(it, nowMs) }
+                        .thenByDescending { it.needsReview }
                         .thenByDescending { it.lapses }
                         .thenBy { it.masteryScore }
                         .thenBy { it.easeFactor }
@@ -114,10 +193,11 @@ object SpacedRepetitionEngine {
             LearnStudyGoal.MEMORIZE_ALL -> {
                 cards.sortedWith(
                     compareBy<Flashcard> {
-                        when (it.status) {
-                            CardMasteryStatus.NOT_STUDIED -> 0
-                            CardMasteryStatus.LEARNING -> 1
-                            CardMasteryStatus.MASTERED -> 2
+                        when (ReviewQueue.categoryOf(it, nowMs)) {
+                            CardStudyCategory.NEW -> 0
+                            CardStudyCategory.LEARNING -> 1
+                            CardStudyCategory.DUE -> 2
+                            CardStudyCategory.WAITING -> 3
                         }
                     }.thenByDescending { it.needsReview }
                         .thenBy { it.nextReviewTimestamp }
@@ -141,7 +221,6 @@ object SpacedRepetitionEngine {
     ): Pair<List<Flashcard>, Int> {
         val block = mutableListOf<Flashcard>()
 
-        // 1. Pull missed cards from previous block(s) first (up to half of block or all if no unseen cards remain)
         val unseenRemaining = (allOrderedCards.size - startIndex).coerceAtLeast(0)
         val maxMissedToTake = if (unseenRemaining > 0) {
             minOf(missedQueue.size, blockSize / 2).coerceAtLeast(minOf(missedQueue.size, 3))
@@ -152,21 +231,19 @@ object SpacedRepetitionEngine {
         val takenMissed = missedQueue.take(maxMissedToTake)
         block.addAll(takenMissed)
 
-        // 2. Fill the rest of the 8-card block with the next unseen cards
         var cursor = startIndex
         while (block.size < blockSize && cursor < allOrderedCards.size) {
             val candidate = allOrderedCards[cursor]
-            if (block.none { it.id == candidate.id }) {
+            if (block.none { it.sessionKey == candidate.sessionKey }) {
                 block.add(candidate)
             }
             cursor++
         }
 
-        // 3. If still under blockSize and there are more missed cards, add them
         if (block.size < blockSize && missedQueue.size > takenMissed.size) {
             for (extra in missedQueue.drop(takenMissed.size)) {
                 if (block.size >= blockSize) break
-                if (block.none { it.id == extra.id }) {
+                if (block.none { it.sessionKey == extra.sessionKey }) {
                     block.add(extra)
                 }
             }
@@ -192,7 +269,6 @@ object SpacedRepetitionEngine {
         if (blockCards.isEmpty()) return emptyList()
         val steps = mutableListOf<LearnStepItem>()
 
-        // 1. Multiple Choice phase for the block
         blockCards.forEach { card ->
             steps.add(
                 LearnStepItem(
@@ -202,7 +278,6 @@ object SpacedRepetitionEngine {
             )
         }
 
-        // 2. Written input phase for a subset of cards that were just in the test
         val writtenCount = when (goal) {
             LearnStudyGoal.EXAM_PREP -> (blockCards.size / 2).coerceIn(1, 4)
             LearnStudyGoal.MEMORIZE_ALL -> ((blockCards.size * 2) / 3).coerceAtLeast(1).coerceAtMost(blockCards.size)

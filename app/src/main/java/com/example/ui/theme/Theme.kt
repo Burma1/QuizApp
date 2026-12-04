@@ -6,7 +6,6 @@ import androidx.compose.runtime.Composable
 import androidx.compose.ui.graphics.Color
 import com.example.quizapp.data.model.AppColorTheme
 
-// Strictly Dark Scheme with Natural Emerald / Forest Green Accents
 private val DarkGreenScheme = darkColorScheme(
     primary = AppPrimaryGreen,
     onPrimary = AppOnPrimaryGreen,

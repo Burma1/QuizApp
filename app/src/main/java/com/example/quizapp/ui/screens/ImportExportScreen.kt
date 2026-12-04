@@ -83,9 +83,20 @@ import androidx.compose.ui.unit.sp
 import com.example.quizapp.data.model.AppLanguage
 import com.example.quizapp.data.model.StudyModule
 import com.example.quizapp.data.repository.QuizRepository
+import androidx.core.content.FileProvider
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
+import androidx.compose.runtime.rememberCoroutineScope
+import java.io.File
 import java.io.BufferedReader
 import java.io.InputStreamReader
 import java.nio.charset.StandardCharsets
+
+/** Текст без картинок обычно небольшой, но совсем огромный модуль в буфер обмена всё равно не поместится. */
+private const val MAX_TEXT_EXPORT_CHARS = 400_000
+private const val TOO_BIG_FOR_TEXT_MESSAGE =
+    "Модуль слишком большой для буфера обмена — сохраните его как файл или нажмите «Поделиться»"
 
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
@@ -101,14 +112,12 @@ fun ImportExportScreen(
     val context = LocalContext.current
     var selectedTab by remember(initialTab) { mutableIntStateOf(initialTab.coerceIn(0, 1)) }
 
-    // Import State
     var rawInputText by remember { mutableStateOf("") }
     var importTitle by remember { mutableStateOf("") }
-    var importCategory by remember { mutableStateOf("Импорт") }
+    var importCategory by remember { mutableStateOf("") }
     var importStatusMessage by remember { mutableStateOf<String?>(null) }
     var parsedCardsCount by remember { mutableIntStateOf(0) }
 
-    // Export State — user/imported modules ALWAYS listed first
     val orderedModules = remember(modules) {
         val custom = modules.filter { !it.id.startsWith("seed_") }
         val seed = modules.filter { it.id.startsWith("seed_") }
@@ -129,16 +138,26 @@ fun ImportExportScreen(
     var moduleSearchQuery by remember { mutableStateOf("") }
 
     val currentExportModule = orderedModules.find { it.id == selectedModuleId } ?: orderedModules.firstOrNull()
+    // Текст для предпросмотра, копирования и «Поделиться» текстом — ВСЕГДА без картинок.
+    // Картинки (раздел images, base64) попадают только в файл: «Сохранить как файл» и «Поделиться» (JSON).
     val exportedText = remember(currentExportModule, exportFormat) {
         if (currentExportModule == null) ""
         else if (exportFormat == "JSON") {
-            repository.exportModuleToJson(currentExportModule)
+            repository.exportModuleToJson(currentExportModule, includeImages = false)
         } else {
             repository.exportModuleToCsv(currentExportModule)
         }
     }
+    val exportImagesCount = remember(currentExportModule) { currentExportModule?.cards?.count { it.hasImage } ?: 0 }
+    val fileContentBuilder: () -> String = {
+        if (currentExportModule != null && exportFormat == "JSON") {
+            repository.exportModuleToJson(currentExportModule, includeImages = true)
+        } else {
+            exportedText
+        }
+    }
+    val exportScope = rememberCoroutineScope()
 
-    // File picker launcher for import
     val filePickerLauncher = rememberLauncherForActivityResult(
         contract = ActivityResultContracts.OpenDocument()
     ) { uri: Uri? ->
@@ -172,7 +191,6 @@ fun ImportExportScreen(
         }
     }
 
-    // File saver launcher for export
     val saveExportLauncher = rememberLauncherForActivityResult(
         contract = ActivityResultContracts.CreateDocument(
             if (exportFormat == "JSON") "application/json" else "text/plain"
@@ -180,8 +198,9 @@ fun ImportExportScreen(
     ) { uri: Uri? ->
         if (uri != null && exportedText.isNotBlank()) {
             try {
+                val fileText = fileContentBuilder()
                 context.contentResolver.openOutputStream(uri)?.use { out ->
-                    out.write(exportedText.toByteArray(StandardCharsets.UTF_8))
+                    out.write(fileText.toByteArray(StandardCharsets.UTF_8))
                 }
                 Toast.makeText(context, "Файл успешно сохранён!", Toast.LENGTH_SHORT).show()
             } catch (e: Exception) {
@@ -279,7 +298,6 @@ fun ImportExportScreen(
                 verticalArrangement = Arrangement.spacedBy(16.dp)
             ) {
                 if (selectedTab == 0) {
-                    // --- IMPORT VIEW ---
                     Card(
                         modifier = Modifier.fillMaxWidth(),
                         shape = RoundedCornerShape(18.dp),
@@ -401,6 +419,7 @@ fun ImportExportScreen(
                                 onValueChange = { importCategory = it },
                                 modifier = Modifier.fillMaxWidth(),
                                 label = { Text("Категория") },
+                                placeholder = { Text("Из файла, иначе «Импорт»") },
                                 shape = RoundedCornerShape(12.dp),
                                 singleLine = true
                             )
@@ -450,7 +469,6 @@ fun ImportExportScreen(
                         }
                     }
                 } else {
-                    // --- EXPORT VIEW ---
                     Card(
                         modifier = Modifier.fillMaxWidth(),
                         shape = RoundedCornerShape(18.dp),
@@ -466,7 +484,6 @@ fun ImportExportScreen(
                             )
                             Spacer(modifier = Modifier.height(10.dp))
 
-                            // Module Selector Button opening searchable ModalBottomSheet
                             Surface(
                                 onClick = {
                                     moduleSearchQuery = ""
@@ -586,6 +603,23 @@ fun ImportExportScreen(
                                 )
                             }
 
+                            if (exportImagesCount > 0 && exportFormat == "JSON") {
+                                Spacer(modifier = Modifier.height(6.dp))
+                                Text(
+                                    text = "В модуле картинок: $exportImagesCount. В предпросмотр и копирование они не входят — " +
+                                        "картинки сохраняются только в файл (кнопки «Сохранить как файл» и «Поделиться»).",
+                                    fontSize = 12.sp,
+                                    color = MaterialTheme.colorScheme.onSurfaceVariant
+                                )
+                            } else if (exportImagesCount > 0) {
+                                Spacer(modifier = Modifier.height(6.dp))
+                                Text(
+                                    text = "Картинки в CSV / текст не выгружаются. Чтобы передать модуль с картинками, выберите формат JSON.",
+                                    fontSize = 12.sp,
+                                    color = MaterialTheme.colorScheme.onSurfaceVariant
+                                )
+                            }
+
                             Spacer(modifier = Modifier.height(16.dp))
                             Row(
                                 modifier = Modifier.fillMaxWidth(),
@@ -593,10 +627,14 @@ fun ImportExportScreen(
                             ) {
                                 OutlinedButton(
                                     onClick = {
-                                        val clipboard = context.getSystemService(Context.CLIPBOARD_SERVICE) as ClipboardManager
-                                        val clip = ClipData.newPlainText("QuizApp Module", exportedText)
-                                        clipboard.setPrimaryClip(clip)
-                                        Toast.makeText(context, "Скопировано в буфер обмена!", Toast.LENGTH_SHORT).show()
+                                        if (exportedText.length > MAX_TEXT_EXPORT_CHARS) {
+                                            Toast.makeText(context, TOO_BIG_FOR_TEXT_MESSAGE, Toast.LENGTH_LONG).show()
+                                        } else {
+                                            val clipboard = context.getSystemService(Context.CLIPBOARD_SERVICE) as ClipboardManager
+                                            val clip = ClipData.newPlainText("QuizApp Module", exportedText)
+                                            clipboard.setPrimaryClip(clip)
+                                            Toast.makeText(context, "Скопировано в буфер обмена!", Toast.LENGTH_SHORT).show()
+                                        }
                                     },
                                     enabled = exportedText.isNotBlank(),
                                     modifier = Modifier
@@ -612,13 +650,47 @@ fun ImportExportScreen(
 
                                 Button(
                                     onClick = {
-                                        val sendIntent = Intent().apply {
-                                            action = Intent.ACTION_SEND
-                                            putExtra(Intent.EXTRA_TEXT, exportedText)
-                                            type = "text/plain"
+                                        val moduleTitle = currentExportModule?.title ?: "module"
+                                        if (exportFormat == "JSON") {
+                                            // JSON (вместе с картинками) отдаём файлом: формируем .json и открываем меню «Поделиться».
+                                            val safeName = moduleTitle
+                                                .replace(Regex("[\\\\/:*?\"<>|]"), "_")
+                                                .take(40)
+                                                .ifBlank { "module" }
+                                            exportScope.launch {
+                                                val shareUri = try {
+                                                    withContext(Dispatchers.IO) {
+                                                        val dir = File(context.cacheDir, "exports").apply { mkdirs() }
+                                                        dir.listFiles()?.forEach { it.delete() }
+                                                        val file = File(dir, "$safeName.json")
+                                                        file.writeText(fileContentBuilder(), Charsets.UTF_8)
+                                                        FileProvider.getUriForFile(context, context.packageName + ".fileprovider", file)
+                                                    }
+                                                } catch (e: Exception) {
+                                                    Toast.makeText(context, "Не удалось подготовить файл: ${e.message}", Toast.LENGTH_LONG).show()
+                                                    null
+                                                }
+                                                if (shareUri != null) {
+                                                    val sendIntent = Intent(Intent.ACTION_SEND).apply {
+                                                        type = "application/json"
+                                                        putExtra(Intent.EXTRA_STREAM, shareUri)
+                                                        putExtra(Intent.EXTRA_SUBJECT, moduleTitle)
+                                                        addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
+                                                    }
+                                                    context.startActivity(Intent.createChooser(sendIntent, "Поделиться модулем '$moduleTitle'"))
+                                                }
+                                            }
+                                        } else if (exportedText.length > MAX_TEXT_EXPORT_CHARS) {
+                                            Toast.makeText(context, TOO_BIG_FOR_TEXT_MESSAGE, Toast.LENGTH_LONG).show()
+                                        } else {
+                                            // CSV / текст — только текст, без картинок.
+                                            val sendIntent = Intent().apply {
+                                                action = Intent.ACTION_SEND
+                                                putExtra(Intent.EXTRA_TEXT, exportedText)
+                                                type = "text/plain"
+                                            }
+                                            context.startActivity(Intent.createChooser(sendIntent, "Поделиться модулем '$moduleTitle'"))
                                         }
-                                        val shareIntent = Intent.createChooser(sendIntent, "Поделиться модулем '${currentExportModule?.title}'")
-                                        context.startActivity(shareIntent)
                                     },
                                     enabled = exportedText.isNotBlank(),
                                     modifier = Modifier
@@ -666,7 +738,6 @@ fun ImportExportScreen(
         }
     }
 
-    // Searchable ModalBottomSheet for picking any module (Custom/Imported first, then Standard)
     if (isModulePickerOpen) {
         val sheetState = rememberModalBottomSheetState(skipPartiallyExpanded = true)
         val filteredCustom = remember(orderedModules, moduleSearchQuery) {

@@ -53,11 +53,9 @@ class ExampleRobolectricTest {
         val ruLocale = SmartTtsHelper.detectLocaleForText("Разрядить обстановку")
         assertEquals("ru", ruLocale.language)
 
-        // Unique Spanish characters -> Spanish ("es")
         val esLocaleAccented = SmartTtsHelper.detectLocaleForText("¡Buenos días! ¿Qué tal?")
         assertEquals("es", esLocaleAccented.language)
 
-        // Pure basic Latin (a-z) is ALWAYS English ("en"), never Spanish accent!
         assertEquals("en", SmartTtsHelper.detectLocaleForText("Bailando en la noche").language)
         assertEquals("en", SmartTtsHelper.detectLocaleForText("Color").language)
         assertEquals("en", SmartTtsHelper.detectLocaleForText("Despacito").language)
@@ -70,20 +68,15 @@ class ExampleRobolectricTest {
         assertEquals("ru", segments[0].locale.language)
         assertEquals("en", segments[1].locale.language)
 
-        // Arabic ("ar")
         assertEquals("ar", SmartTtsHelper.detectLocaleForText("السلام عليكم ورحمة الله").language)
         assertEquals("ar", SmartTtsHelper.detectLocaleForText("مرحبا بك").language)
 
-        // Portuguese ("pt") - unique ã / õ
         assertEquals("pt", SmartTtsHelper.detectLocaleForText("Não tenho coração").language)
 
-        // French ("fr") - unique French letters/diacritics
         assertEquals("fr", SmartTtsHelper.detectLocaleForText("J'aime beaucoup cette chanson française").language)
 
-        // German ("de") - unique umlauts/Eszett
         assertEquals("de", SmartTtsHelper.detectLocaleForText("Ich möchte Deutsch lernen").language)
 
-        // Kazakh ("kk") - unique Kazakh Cyrillic letters
         assertEquals("kk", SmartTtsHelper.detectLocaleForText("Сәлеметсіз бе, қалайсың?").language)
         assertEquals("kk", SmartTtsHelper.detectLocaleForText("Қайырлы таң достар").language)
     }
@@ -99,7 +92,6 @@ class ExampleRobolectricTest {
             )
         }
 
-        // 1st block should have exactly 8 cards
         val (firstBlock, cursorAfterFirst) = SpacedRepetitionEngine.buildNextBlockOf8(
             allOrderedCards = sampleCards,
             startIndex = 0,
@@ -110,10 +102,8 @@ class ExampleRobolectricTest {
         assertEquals("card_1", firstBlock.first().id)
         assertEquals("card_8", firstBlock.last().id)
 
-        // Suppose user missed 2 cards in the first block ("card_2" and "card_5")
         val missedFromFirst = listOf(sampleCards[1], sampleCards[4])
 
-        // 2nd block should have 8 cards total: the 2 missed cards from block 1 + 6 new cards ("card_9".."card_14")
         val (secondBlock, cursorAfterSecond) = SpacedRepetitionEngine.buildNextBlockOf8(
             allOrderedCards = sampleCards,
             startIndex = cursorAfterFirst,
@@ -137,14 +127,12 @@ class ExampleRobolectricTest {
         }
 
         val examSteps = SpacedRepetitionEngine.buildLearnStepsForBlock(blockCards, LearnStudyGoal.EXAM_PREP)
-        // First 8 steps are MULTIPLE_CHOICE, followed by WRITTEN steps for a subset of those 8 cards
         assertTrue(examSteps.size > 8)
         val mcSteps = examSteps.take(8)
         val writtenSteps = examSteps.drop(8)
         assertTrue(mcSteps.all { it.questionType == LearnQuestionType.MULTIPLE_CHOICE })
         assertTrue(writtenSteps.isNotEmpty())
         assertTrue(writtenSteps.all { it.questionType == LearnQuestionType.WRITTEN })
-        // Every written step must be one of the cards from the MC test block
         val blockIds = blockCards.map { it.id }.toSet()
         assertTrue(writtenSteps.all { it.card.id in blockIds })
 
@@ -162,21 +150,18 @@ class ExampleRobolectricTest {
             definition = "Present everywhere"
         )
 
-        // 1st review GOOD -> repetitions = 1, intervalDays = 1, status = LEARNING
         val afterFirstGood = SpacedRepetitionEngine.applyAnkiReview(card, AnkiGrade.GOOD, nowMs = 1000L)
         assertEquals(1, afterFirstGood.repetitions)
         assertEquals(1, afterFirstGood.intervalDays)
         assertEquals(CardMasteryStatus.LEARNING, afterFirstGood.status)
         assertFalse(afterFirstGood.needsReview)
 
-        // 2nd review GOOD -> repetitions = 2, intervalDays = 4, status = MASTERED
         val afterSecondGood = SpacedRepetitionEngine.applyAnkiReview(afterFirstGood, AnkiGrade.GOOD, nowMs = 2000L)
         assertEquals(2, afterSecondGood.repetitions)
         assertEquals(4, afterSecondGood.intervalDays)
         assertEquals(CardMasteryStatus.MASTERED, afterSecondGood.status)
         assertTrue(afterSecondGood.isMastered)
 
-        // Lapse (AGAIN) -> resets repetitions to 0, increments lapses, sets needsReview = true
         val afterAgain = SpacedRepetitionEngine.applyAnkiReview(afterSecondGood, AnkiGrade.AGAIN, nowMs = 3000L)
         assertEquals(0, afterAgain.repetitions)
         assertEquals(0, afterAgain.intervalDays)
@@ -207,7 +192,6 @@ class ExampleRobolectricTest {
         )
         assertEquals(5, fiveCards.size)
 
-        // 1000 cards generation & extraction
         assertEquals(1000, aiClient.extractRequestedCardCount("создай 1000 карточек по английскому"))
         val thousandCards = aiClient.generateFlashcards(
             provider = AiProvider.GOOGLE_GEMINI,
@@ -218,7 +202,6 @@ class ExampleRobolectricTest {
         )
         assertEquals(1000, thousandCards.size)
 
-        // 5000 cards generation & extraction + SpacedRepetitionEngine block-of-8 handling
         assertEquals(5000, aiClient.extractRequestedCardCount("сгенерируй по 5000 карточек IT терминов"))
         val fiveThousandCards = aiClient.generateFlashcards(
             provider = AiProvider.GOOGLE_GEMINI,
@@ -267,66 +250,26 @@ class ExampleRobolectricTest {
     }
 
     @Test
-    fun `AI Chat does not create modules on general or library questions and only creates on explicit commands`() = runTest {
-        val quizRepo = QuizRepository(context)
-        val initialModuleCount = quizRepo.modules.value.size
-
-        // 1. Asking what modules exist must NOT create a new module
-        quizRepo.askAiTutor("какие модули у меня есть созданные тобой")
-        assertEquals(initialModuleCount, quizRepo.modules.value.size)
-        val lastMsg1 = quizRepo.chatMessages.value.last()
-        assertFalse(lastMsg1.text.contains("Создан новый модуль"))
-        assertTrue(lastMsg1.createdModuleId == null)
-
-        // 2. Asking a general question containing the word "карточки" or "модули" must NOT create a module
-        quizRepo.askAiTutor("Как лучше учить карточки и модули перед экзаменом?")
-        assertEquals(initialModuleCount, quizRepo.modules.value.size)
-        val lastMsg2 = quizRepo.chatMessages.value.last()
-        assertTrue(lastMsg2.createdModuleId == null)
-
-        // 3. Explicit creation command MUST create a new module
-        quizRepo.askAiTutor("Создай карточки: Фрукты (Apple - Яблоко, Banana - Банан)")
-        assertEquals(initialModuleCount + 1, quizRepo.modules.value.size)
-        val createdMod = quizRepo.modules.value.first { !it.id.startsWith("seed_") }
-        assertEquals("Фрукты", createdMod.title)
-
-        // 4. Asking what modules were created by AI now lists "Фрукты" and does NOT create another module
-        quizRepo.askAiTutor("какие модули у меня есть созданные тобой")
-        assertEquals(initialModuleCount + 1, quizRepo.modules.value.size)
-        val lastMsg4 = quizRepo.chatMessages.value.last()
-        assertTrue(lastMsg4.text.contains("Фрукты"))
-        assertTrue(lastMsg4.createdModuleId == null)
-
-        // 5. Deleting the module removes it from the repository
-        quizRepo.deleteModule(createdMod.id)
-        assertEquals(initialModuleCount, quizRepo.modules.value.size)
-    }
-
-    @Test
     fun `Adding editing and deleting terms in custom and seed modules persists across repository reloads`() {
         val repo1 = QuizRepository(context)
         val seedId = repo1.modules.value.first { it.id.startsWith("seed_") }.id
         val initialSeedCount = repo1.modules.value.first { it.id == seedId }.cards.size
 
-        // Add term to seed module
         repo1.addCardToModule(seedId, "Break a leg", "Ни пуха ни пера", "Break a leg on stage!")
         val addedCard = repo1.modules.value.first { it.id == seedId }.cards.last()
         assertEquals("Break a leg", addedCard.term)
         assertEquals(initialSeedCount + 1, repo1.modules.value.first { it.id == seedId }.cards.size)
 
-        // Update term
         repo1.updateCardInModule(seedId, addedCard.id, "Break a leg!", "Удачи!", "Break a leg tonight!")
         val updatedCard = repo1.modules.value.first { it.id == seedId }.cards.first { it.id == addedCard.id }
         assertEquals("Break a leg!", updatedCard.term)
         assertEquals("Удачи!", updatedCard.definition)
 
-        // Reload repository from SharedPreferences and verify persistence
         val repo2 = QuizRepository(context)
         val reloadedMod = repo2.modules.value.first { it.id == seedId }
         assertEquals(initialSeedCount + 1, reloadedMod.cards.size)
         assertEquals("Удачи!", reloadedMod.cards.first { it.id == addedCard.id }.definition)
 
-        // Delete term
         repo2.deleteCardFromModule(seedId, addedCard.id)
         val repo3 = QuizRepository(context)
         assertEquals(initialSeedCount, repo3.modules.value.first { it.id == seedId }.cards.size)
@@ -341,7 +284,6 @@ class ExampleRobolectricTest {
         ).copy(category = "Биология")
         repo.saveModule(imported)
 
-        // Imported/custom modules appear first so export selector always shows them cleanly
         val firstMod = repo.modules.value.first()
         assertEquals("Зоология 7 класс", firstMod.title)
         assertEquals("Биология", firstMod.category)
@@ -357,11 +299,8 @@ class ExampleRobolectricTest {
     }
 
     @Test
-    fun `AI action tag creates and updates modules cleanly and removes service tags`() {
-        val repo = QuizRepository(context)
+    fun `Prose sentences do not produce broken flashcards when parsing AI text`() {
         val aiClient = AiClient()
-
-        // 1. Ensure prose with colons doesn't produce garbage fragments like "скелеты).Ш..."
         val messyProse = """
             Бывает, классика жанра перед концом четверти.
             По оглавлению до 6-го параграфа у нас база: § 1. Зоология как наука.
@@ -370,50 +309,12 @@ class ExampleRobolectricTest {
         """.trimIndent()
         val parsedProse = aiClient.parseFlashcardsFromJsonOrText(messyProse, "tmp")
         assertTrue("Prose sentences must not produce broken flashcards", parsedProse.isEmpty())
-
-        // 2. Execute <quizapp_action> create_module
-        val aiResponseCreate = """
-            Готово! Я разобрал конспект по зоологии и создал 3 карточки.
-            [Program finished]
-            <quizapp_action>
-            {"action":"create_module","title":"Зоология §1","category":"Биология","cards":[
-              {"term":"Зоология","definition":"Наука о животных: их строении, поведении и развитии."},
-              {"term":"Этология","definition":"Раздел зоологии, изучающий поведение животных."},
-              {"term":"Ихтиология","definition":"Раздел зоологии, изучающий рыб."}
-            ]}
-            </quizapp_action>
-        """.trimIndent()
-
-        val processedCreate = repo.processAiActionResponse(aiResponseCreate, "создай карточки по зоологии")
-        assertFalse(processedCreate.visibleText.contains("quizapp_action"))
-        assertFalse(processedCreate.visibleText.contains("[Program finished]"))
-        assertNotNull(processedCreate.createdModuleId)
-        assertEquals("Зоология §1", processedCreate.createdModuleTitle)
-        assertEquals(3, processedCreate.suggestedCards.size)
-
-        val createdId = processedCreate.createdModuleId!!
-        val storedMod = repo.modules.value.first { it.id == createdId }
-        assertEquals(3, storedMod.cards.size)
-
-        // 3. Execute <quizapp_action> add_cards to the created module
-        val aiResponseAdd = """
-            Добавил ещё одну карточку в модуль «Зоология §1».
-            <quizapp_action>
-            {"action":"add_cards","module_id":"$createdId","cards":[
-              {"term":"Бионика","definition":"Использование природных инженерных решений в технике."}
-            ]}
-            </quizapp_action>
-        """.trimIndent()
-        val processedAdd = repo.processAiActionResponse(aiResponseAdd, "добавь бионику")
-        assertEquals(createdId, processedAdd.createdModuleId)
-        assertEquals(4, repo.modules.value.first { it.id == createdId }.cards.size)
     }
 
     @Test
     fun `Full database export and import preserves custom cards progress needsReview learning mastered starred and folder order`() {
         val repo1 = QuizRepository(context)
 
-        // 1. Create custom folders and custom module
         repo1.createFolder("Экзамен Биология")
         repo1.createFolder("IT Собеседование")
         val customMod = StudyModule(
@@ -429,36 +330,28 @@ class ExampleRobolectricTest {
         )
         repo1.saveModule(customMod)
 
-        // 2. Set different mastery statuses:
-        // cb_1 -> MASTERED (2x known) + Starred
         repo1.updateCardMastery("custom_bio_1", "cb_1", isKnown = true)
         repo1.updateCardMastery("custom_bio_1", "cb_1", isKnown = true)
         repo1.toggleCardStarred("custom_bio_1", "cb_1")
 
-        // cb_2 -> LEARNING (1x known)
         repo1.updateCardMastery("custom_bio_1", "cb_2", isKnown = true)
 
-        // cb_3 -> needsReview (missed) + Starred
         repo1.updateCardMastery("custom_bio_1", "cb_3", isKnown = false)
         repo1.toggleCardStarred("custom_bio_1", "cb_3")
 
-        // Also star and mark progress on a seed module card
         val seedMod = repo1.modules.value.first { it.id.startsWith("seed_") }
         val seedCardId = seedMod.cards.first().id
         repo1.updateCardMastery(seedMod.id, seedCardId, isKnown = true)
         repo1.toggleCardStarred(seedMod.id, seedCardId)
 
-        // 3. Reorder folders and rename a folder
         repo1.renameFolder("IT Собеседование", "Архитектура ПО")
         repo1.setFolderOrder(listOf("Экзамен Биология", "Архитектура ПО", "Английский язык", "Общее"))
 
-        // 4. Export full database JSON
         val exportedJson = repo1.exportFullDatabaseToJson()
         assertTrue(exportedJson.contains("quizapp_full_db_v2"))
         assertTrue(exportedJson.contains("Клеточная биология"))
         assertTrue(exportedJson.contains("Экзамен Биология"))
 
-        // 5. Wipe SharedPreferences completely and restore into a fresh repository
         context.getSharedPreferences("quizapp_prefs", Context.MODE_PRIVATE).edit().clear().commit()
         val repoFresh = QuizRepository(context)
         assertFalse(repoFresh.modules.value.any { it.id == "custom_bio_1" })
@@ -472,7 +365,6 @@ class ExampleRobolectricTest {
         assertEquals(1, summary.needsReviewCards)
         assertEquals(3, summary.starredCards)
 
-        // 6. Verify restored state across a brand-new repository reload
         val repoReloaded = QuizRepository(context)
         val restoredBio = repoReloaded.modules.value.first { it.id == "custom_bio_1" }
         assertEquals("Экзамен Биология", restoredBio.category)
@@ -490,7 +382,6 @@ class ExampleRobolectricTest {
         assertTrue(c3.needsReview)
         assertTrue(c3.isStarred)
 
-        // Verify folder order was preserved
         assertEquals("Экзамен Биология", repoReloaded.folderOrder.value.first())
         assertTrue(repoReloaded.customFolders.value.contains("Архитектура ПО"))
     }
@@ -517,7 +408,6 @@ class ExampleRobolectricTest {
 
     @Test
     fun `SmartTtsHelper uses strict letter-based detection and QuizRepository stores and clears recent TTS languages`() {
-        // 1. Any basic Latin a-z text is strictly English (never Spanish accent on English words)
         assertEquals("en", SmartTtsHelper.detectLocaleForText("I'm coming").language)
         assertEquals("en", SmartTtsHelper.detectLocaleForText("camera").language)
         assertEquals("en", SmartTtsHelper.detectLocaleForText("solo").language)
@@ -527,7 +417,6 @@ class ExampleRobolectricTest {
             SmartTtsHelper.detectLocaleForText("I'm coming", SmartTtsHelper.spanishLocale).language
         )
 
-        // 2. Unique non-English letters identify their language accurately
         assertEquals("ru", SmartTtsHelper.detectLocaleForText("Первое").language)
         assertEquals("kk", SmartTtsHelper.detectLocaleForText("Сәлем, қалың қалай?").language)
         assertEquals("ar", SmartTtsHelper.detectLocaleForText("مرحبا كيف حالك").language)
@@ -536,7 +425,6 @@ class ExampleRobolectricTest {
         assertEquals("fr", SmartTtsHelper.detectLocaleForText("Cœur et lumière").language)
         assertEquals("de", SmartTtsHelper.detectLocaleForText("Straße und Größe").language)
 
-        // 3. Multi-alphabet splitting across Cyrillic / basic Latin / unique Spanish
         val segments = SmartTtsHelper.splitIntoLanguageSegments("Первое: I'm coming — ¿Qué tal?")
         assertEquals(3, segments.size)
         assertEquals("Первое", segments[0].text)
@@ -546,7 +434,6 @@ class ExampleRobolectricTest {
         assertEquals("¿Qué tal?", segments[2].text)
         assertEquals("es", segments[2].locale.language)
 
-        // 4. Repository persistence for Recently Used TTS languages and Trash clear action
         val repo = QuizRepository(context)
         assertTrue(repo.recentTtsLanguages.value.isEmpty())
 
@@ -555,11 +442,9 @@ class ExampleRobolectricTest {
         repo.addRecentTtsLanguage("es-ES") // Moves to front without duplicates
         assertEquals(listOf("es-ES", "de-DE"), repo.recentTtsLanguages.value)
 
-        // Survives repository reload
         val repoReloaded = QuizRepository(context)
         assertEquals(listOf("es-ES", "de-DE"), repoReloaded.recentTtsLanguages.value)
 
-        // Clear removes all recent entries persistently
         repoReloaded.clearRecentTtsLanguages()
         assertTrue(repoReloaded.recentTtsLanguages.value.isEmpty())
         val repoAfterClear = QuizRepository(context)

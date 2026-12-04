@@ -35,6 +35,7 @@ import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.verticalScroll
+import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.filled.ArrowBack
 import androidx.compose.material.icons.automirrored.filled.KeyboardArrowRight
@@ -107,6 +108,7 @@ import androidx.compose.ui.unit.sp
 import androidx.compose.ui.window.Dialog
 import androidx.compose.ui.window.DialogProperties
 import com.example.BuildConfig
+import androidx.compose.ui.text.input.KeyboardType
 import com.example.quizapp.data.locale.QuizStrings
 import com.example.quizapp.data.model.AiProfile
 import com.example.quizapp.data.model.AiProvider
@@ -114,6 +116,21 @@ import com.example.quizapp.data.model.AppColorTheme
 import com.example.quizapp.data.model.AppLanguage
 import com.example.quizapp.data.model.AppThemeMode
 import com.example.quizapp.data.model.DatabaseRestoreResult
+import androidx.compose.runtime.key
+import androidx.compose.runtime.mutableStateListOf
+import androidx.compose.runtime.mutableStateMapOf
+import androidx.compose.runtime.mutableFloatStateOf
+import androidx.compose.animation.core.Animatable
+import androidx.compose.animation.core.animate
+import androidx.compose.ui.graphics.graphicsLayer
+import androidx.compose.ui.zIndex
+import androidx.compose.ui.layout.onSizeChanged
+import androidx.compose.ui.platform.LocalHapticFeedback
+import androidx.compose.ui.hapticfeedback.HapticFeedbackType
+import com.example.quizapp.ui.components.holdToDrag
+import androidx.compose.foundation.background
+import androidx.compose.material.icons.filled.Notifications
+import com.example.quizapp.notifications.ReviewNotificationSettings
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
@@ -121,12 +138,17 @@ import kotlinx.coroutines.withContext
 private enum class SettingsSubPage {
     ROOT,
     AI_MODE,
+    NOTIFICATIONS,
     DATABASE_BACKUP
 }
+
+/** С какого раздела открыть настройки. AI_MODE — «Режим ИИ» (например, из чата с репетитором). */
+enum class SettingsStartPage { ROOT, AI_MODE }
 
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
 fun SettingsScreen(
+    startPage: SettingsStartPage = SettingsStartPage.ROOT,
     activeLanguage: AppLanguage,
     onLanguageChange: (AppLanguage) -> Unit,
     themeMode: AppThemeMode,
@@ -136,25 +158,41 @@ fun SettingsScreen(
     aiProfiles: List<AiProfile>,
     activeProfile: AiProfile,
     onSelectProfile: (String) -> Unit,
-    onAddProfile: (name: String, provider: AiProvider, apiKey: String, modelId: String) -> Unit,
+    onAddProfile: (name: String, provider: AiProvider, apiKey: String, modelId: String, fetchedModels: List<String>) -> Unit,
+    onSaveFetchedModels: (profileId: String, provider: AiProvider, models: List<String>) -> Unit = { _, _, _ -> },
     onUpdateProfile: (AiProfile) -> Unit,
     onDeleteProfile: (String) -> Unit,
+    /** Новый порядок профилей ИИ (id по порядку) после переноса пальцем. */
+    onReorderProfiles: (List<String>) -> Unit = {},
+    notificationSettings: ReviewNotificationSettings = ReviewNotificationSettings(),
+    onNotificationSettingsChange: (ReviewNotificationSettings) -> Unit = {},
     onFetchModels: suspend (AiProvider, String) -> com.example.quizapp.data.ai.FetchModelsResult,
     databaseSummary: DatabaseRestoreResult = DatabaseRestoreResult(0, 0, 0, 0, 0, 0, 0, 0),
     onExportFullDatabase: () -> String = { "{}" },
+    /** Запись полной копии (вместе с картинками карточек) в файл потоком. null — только текст из onExportFullDatabase. */
+    onWriteFullBackup: ((java.io.OutputStream) -> Unit)? = null,
     onImportFullDatabase: (String, Boolean) -> Result<DatabaseRestoreResult> = { _, _ ->
         Result.failure(IllegalStateException("Not wired"))
     },
     onOpenImportExport: () -> Unit = {},
     onBack: () -> Unit
 ) {
-    var subPage by remember { mutableStateOf(SettingsSubPage.ROOT) }
+    val startSubPage = when (startPage) {
+        SettingsStartPage.ROOT -> SettingsSubPage.ROOT
+        SettingsStartPage.AI_MODE -> SettingsSubPage.AI_MODE
+    }
+    var subPage by remember { mutableStateOf(startSubPage) }
+    // Если настройки открыли сразу на подразделе (из чата), «Назад» из него уходит обратно, а не в корень настроек.
+    val closeSubPage: () -> Unit = {
+        if (startSubPage != SettingsSubPage.ROOT && subPage == startSubPage) onBack()
+        else subPage = SettingsSubPage.ROOT
+    }
     var showLanguageDialog by remember { mutableStateOf(false) }
     var showCreateDialog by remember { mutableStateOf(false) }
     var editingProfile by remember { mutableStateOf<AiProfile?>(null) }
 
     BackHandler(enabled = subPage != SettingsSubPage.ROOT) {
-        subPage = SettingsSubPage.ROOT
+        closeSubPage()
     }
 
     AnimatedContent(
@@ -176,7 +214,9 @@ fun SettingsScreen(
                     activeLanguage = activeLanguage,
                     activeProfile = activeProfile,
                     databaseSummary = databaseSummary,
+                    notificationSettings = notificationSettings,
                     onOpenAiMode = { subPage = SettingsSubPage.AI_MODE },
+                    onOpenNotifications = { subPage = SettingsSubPage.NOTIFICATIONS },
                     onOpenLanguageDialog = { showLanguageDialog = true },
                     onOpenDatabaseBackup = { subPage = SettingsSubPage.DATABASE_BACKUP },
                     onBack = onBack
@@ -191,6 +231,15 @@ fun SettingsScreen(
                     onAddClick = { showCreateDialog = true },
                     onEditClick = { editingProfile = it },
                     onDeleteClick = onDeleteProfile,
+                    onReorderProfiles = onReorderProfiles,
+                    onBack = closeSubPage
+                )
+            }
+            SettingsSubPage.NOTIFICATIONS -> {
+                NotificationsSettingsSubScreen(
+                    activeLanguage = activeLanguage,
+                    settings = notificationSettings,
+                    onSettingsChange = onNotificationSettingsChange,
                     onBack = { subPage = SettingsSubPage.ROOT }
                 )
             }
@@ -199,6 +248,7 @@ fun SettingsScreen(
                     activeLanguage = activeLanguage,
                     databaseSummary = databaseSummary,
                     onExportFullDatabase = onExportFullDatabase,
+                    onWriteFullBackup = onWriteFullBackup,
                     onImportFullDatabase = onImportFullDatabase,
                     onBack = { subPage = SettingsSubPage.ROOT }
                 )
@@ -220,16 +270,19 @@ fun SettingsScreen(
     if (showCreateDialog) {
         val nextNumber = (aiProfiles.maxOfOrNull { it.orderNumber } ?: 0) + 1
         AiProfileModalDialog(
+            activeLanguage = activeLanguage,
             title = "Новый профиль ИИ #$nextNumber",
             orderNumber = nextNumber,
             initialName = "",
             initialProvider = AiProvider.GOOGLE_GEMINI,
             initialApiKey = "",
             initialModel = AiProvider.GOOGLE_GEMINI.defaultModel,
+            initialFetchedModels = emptyList(),
             onFetchModels = onFetchModels,
+            onModelsFetched = null,
             onDismiss = { showCreateDialog = false },
-            onConfirm = { name, provider, apiKey, modelId ->
-                onAddProfile(name, provider, apiKey, modelId)
+            onConfirm = { name, provider, apiKey, modelId, fetchedModels ->
+                onAddProfile(name, provider, apiKey, modelId, fetchedModels)
                 showCreateDialog = false
             }
         )
@@ -237,21 +290,27 @@ fun SettingsScreen(
 
     editingProfile?.let { profileToEdit ->
         AiProfileModalDialog(
+            activeLanguage = activeLanguage,
             title = "Профиль #${profileToEdit.orderNumber}",
             orderNumber = profileToEdit.orderNumber,
             initialName = profileToEdit.name,
             initialProvider = profileToEdit.provider,
             initialApiKey = profileToEdit.apiKey,
             initialModel = profileToEdit.modelId,
+            initialFetchedModels = profileToEdit.fetchedModels,
             onFetchModels = onFetchModels,
+            onModelsFetched = { provider, models ->
+                onSaveFetchedModels(profileToEdit.id, provider, models)
+            },
             onDismiss = { editingProfile = null },
-            onConfirm = { name, provider, apiKey, modelId ->
+            onConfirm = { name, provider, apiKey, modelId, fetchedModels ->
                 onUpdateProfile(
                     profileToEdit.copy(
                         name = name,
                         provider = provider,
                         apiKey = apiKey,
-                        modelId = modelId
+                        modelId = modelId,
+                        fetchedModels = fetchedModels
                     )
                 )
                 editingProfile = null
@@ -266,7 +325,9 @@ private fun SettingsRootScreen(
     activeLanguage: AppLanguage,
     activeProfile: AiProfile,
     databaseSummary: DatabaseRestoreResult,
+    notificationSettings: ReviewNotificationSettings,
     onOpenAiMode: () -> Unit,
+    onOpenNotifications: () -> Unit,
     onOpenLanguageDialog: () -> Unit,
     onOpenDatabaseBackup: () -> Unit,
     onBack: () -> Unit
@@ -359,7 +420,6 @@ private fun SettingsRootScreen(
                 .padding(horizontal = 16.dp, vertical = 8.dp),
             verticalArrangement = Arrangement.spacedBy(20.dp)
         ) {
-            // Section 1: General (1st button = AI Mode, 2nd button = Language)
             Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
                 Text(
                     text = generalSectionTitle,
@@ -376,7 +436,6 @@ private fun SettingsRootScreen(
                     modifier = Modifier.fillMaxWidth()
                 ) {
                     Column {
-                        // 1. Режим ИИ (First button)
                         SettingsListRow(
                             icon = Icons.Default.Psychology,
                             iconTint = MaterialTheme.colorScheme.primary,
@@ -392,7 +451,6 @@ private fun SettingsRootScreen(
                             color = MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.5f)
                         )
 
-                        // 2. Язык (Second button)
                         SettingsListRow(
                             icon = Icons.Default.Language,
                             iconTint = MaterialTheme.colorScheme.primary,
@@ -402,11 +460,25 @@ private fun SettingsRootScreen(
                             showChevron = true,
                             testTag = "settings_language_row"
                         )
+
+                        HorizontalDivider(
+                            modifier = Modifier.padding(start = 60.dp, end = 16.dp),
+                            color = MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.5f)
+                        )
+
+                        SettingsListRow(
+                            icon = Icons.Default.Notifications,
+                            iconTint = MaterialTheme.colorScheme.primary,
+                            title = notificationsTitle(activeLanguage),
+                            subtitle = notificationsSummary(activeLanguage, notificationSettings),
+                            onClick = onOpenNotifications,
+                            showChevron = true,
+                            testTag = "settings_notifications_row"
+                        )
                     }
                 }
             }
 
-            // Section 2: Full Database Backup & App Info
             Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
                 Text(
                     text = appSectionTitle,
@@ -460,6 +532,7 @@ private fun DatabaseBackupSubScreen(
     activeLanguage: AppLanguage,
     databaseSummary: DatabaseRestoreResult,
     onExportFullDatabase: () -> String,
+    onWriteFullBackup: ((java.io.OutputStream) -> Unit)?,
     onImportFullDatabase: (String, Boolean) -> Result<DatabaseRestoreResult>,
     onBack: () -> Unit
 ) {
@@ -480,10 +553,16 @@ private fun DatabaseBackupSubScreen(
                 isBusy = true
                 val result = withContext(Dispatchers.IO) {
                     runCatching {
-                        val json = onExportFullDatabase()
-                        context.contentResolver.openOutputStream(uri)?.use { out ->
-                            out.write(json.toByteArray(Charsets.UTF_8))
-                        } ?: error("Не удалось открыть поток для записи файла")
+                        val output = context.contentResolver.openOutputStream(uri)
+                            ?: error("Не удалось открыть поток для записи файла")
+                        output.use { stream ->
+                            val streamWriter = onWriteFullBackup
+                            if (streamWriter != null) {
+                                streamWriter(stream)
+                            } else {
+                                stream.write(onExportFullDatabase().toByteArray(Charsets.UTF_8))
+                            }
+                        }
                     }
                 }
                 isBusy = false
@@ -579,7 +658,6 @@ private fun DatabaseBackupSubScreen(
                 .padding(horizontal = 16.dp, vertical = 10.dp),
             verticalArrangement = Arrangement.spacedBy(16.dp)
         ) {
-            // Current database overview card
             Surface(
                 shape = RoundedCornerShape(18.dp),
                 color = MaterialTheme.colorScheme.surfaceContainerLow,
@@ -624,14 +702,13 @@ private fun DatabaseBackupSubScreen(
                         DbStatBadge("Всего карточек: ${databaseSummary.totalCards}")
                         DbStatBadge("Усвоено: ${databaseSummary.masteredCards}")
                         DbStatBadge("Изучено: ${databaseSummary.learningCards}")
-                        DbStatBadge("Повторить: ${databaseSummary.needsReviewCards}")
+                        DbStatBadge("Повторить: ${databaseSummary.dueCards}")
                         DbStatBadge("⭐ Избранные: ${databaseSummary.starredCards}")
                         DbStatBadge("Папок: ${databaseSummary.foldersCount}")
                     }
                 }
             }
 
-            // Status message banner
             AnimatedVisibility(visible = statusMessage != null) {
                 statusMessage?.let { msg ->
                     Surface(
@@ -676,7 +753,6 @@ private fun DatabaseBackupSubScreen(
                 }
             }
 
-            // Section 1: Export full DB
             Text(
                 text = "Экспорт всей базы данных",
                 style = MaterialTheme.typography.labelLarge,
@@ -713,7 +789,7 @@ private fun DatabaseBackupSubScreen(
                         )
                         Spacer(modifier = Modifier.width(8.dp))
                         Text(
-                            text = "Сохранить всю базу в файл (.json)",
+                            text = "Сохранить всю базу в файл (.json, с картинками)",
                             fontWeight = FontWeight.SemiBold
                         )
                     }
@@ -754,7 +830,8 @@ private fun DatabaseBackupSubScreen(
                                 val clipboard = context.getSystemService(Context.CLIPBOARD_SERVICE) as ClipboardManager
                                 clipboard.setPrimaryClip(ClipData.newPlainText("QuizApp Full Backup", json))
                                 isErrorStatus = false
-                                statusMessage = "JSON полной резервной копии скопирован в буфер обмена (${databaseSummary.totalCards} карточек)."
+                                statusMessage = "JSON полной резервной копии скопирован в буфер обмена (${databaseSummary.totalCards} карточек). " +
+                                    "Картинки карточек в текстовую копию не входят — чтобы сохранить их, используйте «Сохранить всю базу в файл»."
                             },
                             enabled = !isBusy,
                             modifier = Modifier
@@ -775,7 +852,6 @@ private fun DatabaseBackupSubScreen(
                 }
             }
 
-            // Section 2: Import / Restore full DB
             Text(
                 text = "Импорт и восстановление базы",
                 style = MaterialTheme.typography.labelLarge,
@@ -801,7 +877,6 @@ private fun DatabaseBackupSubScreen(
                         color = MaterialTheme.colorScheme.onSurface
                     )
 
-                    // Option 1: Replace
                     Row(
                         modifier = Modifier
                             .fillMaxWidth()
@@ -831,7 +906,6 @@ private fun DatabaseBackupSubScreen(
                         }
                     }
 
-                    // Option 2: Merge
                     Row(
                         modifier = Modifier
                             .fillMaxWidth()
@@ -1107,12 +1181,104 @@ private fun AiModeSettingsSubScreen(
     onAddClick: () -> Unit,
     onEditClick: (AiProfile) -> Unit,
     onDeleteClick: (String) -> Unit,
+    onReorderProfiles: (List<String>) -> Unit,
     onBack: () -> Unit
 ) {
     val titleText = when (activeLanguage) {
         AppLanguage.RU -> "Режим ИИ"
         AppLanguage.EN -> "AI Mode"
         AppLanguage.ES -> "Modo IA"
+    }
+
+    // Перенос профилей пальцем (как у папок в библиотеке: удержать, затем вести вверх-вниз)
+    val haptic = LocalHapticFeedback.current
+    val dragScope = rememberCoroutineScope()
+    var draggingId by remember { mutableStateOf<String?>(null) }
+    var dragTop by remember { mutableFloatStateOf(0f) }
+    var dragSettling by remember { mutableStateOf(false) }
+    val workingOrder = remember { mutableStateListOf<String>() }
+    val rowHeights = remember { mutableStateMapOf<String, Int>() }
+    val profilesById = remember(aiProfiles) { aiProfiles.associateBy { it.id } }
+    val shownProfiles = if (draggingId != null) workingOrder.mapNotNull { profilesById[it] } else aiProfiles
+    val shownIds = shownProfiles.map { it.id }
+
+    /** Верх строки в колонке при текущем порядке: сумма высот строк выше неё. */
+    fun slotTopOf(id: String): Float {
+        var y = 0f
+        for (other in shownIds) {
+            if (other == id) break
+            y += (rowHeights[other] ?: 0).toFloat()
+        }
+        return y
+    }
+
+    val canReorder = aiProfiles.size > 1
+
+    val startProfileDrag: (String) -> Unit = start@{ id ->
+        if (draggingId != null || dragSettling || !canReorder) return@start
+        workingOrder.clear()
+        workingOrder.addAll(aiProfiles.map { it.id })
+        dragTop = slotTopOf(id)
+        draggingId = id
+        haptic.performHapticFeedback(HapticFeedbackType.LongPress)
+    }
+
+    /**
+     * Куда сейчас «попадает» переносимая строка: ближайшая к её середине строка — туда и переставляем
+     * (за один шаг можно перескочить сразу несколько профилей, быстрый палец ничего не пропускает).
+     * Чтобы порядок не дребезжал на границе двух строк, собственная строка «липкая»: пока середина не вышла
+     * за её пределы больше чем на 20% высоты, остаёмся на месте. Так же устроен перенос папок в библиотеке.
+     */
+    fun profileReorderStep(id: String) {
+        val current = workingOrder.indexOf(id)
+        if (current < 0) return
+        val height = rowHeights[id]?.toFloat() ?: return
+        val center = dragTop + height / 2f
+        var pos = 0f
+        var bestIndex = current
+        var bestDistance = Float.MAX_VALUE
+        for ((i, other) in workingOrder.withIndex()) {
+            val h = (rowHeights[other] ?: 0).toFloat()
+            if (i == current) {
+                val stick = h * 0.2f
+                if (center >= pos - stick && center <= pos + h + stick) return
+            }
+            val distance = kotlin.math.abs(center - (pos + h / 2f))
+            if (distance < bestDistance) {
+                bestDistance = distance
+                bestIndex = i
+            }
+            pos += h
+        }
+        if (bestIndex != current) {
+            workingOrder.add(bestIndex, workingOrder.removeAt(current))
+            haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
+        }
+    }
+
+    val dragProfileBy: (String, Float) -> Unit = drag@{ id, dy ->
+        if (draggingId != id || dragSettling) return@drag
+        dragTop += dy
+        profileReorderStep(id)
+    }
+
+    val endProfileDrag: () -> Unit = end@{
+        val id = draggingId ?: return@end
+        if (dragSettling) return@end
+        dragSettling = true
+        val finalOrder = workingOrder.toList()
+        // Сохраняем сразу при отпускании — не ждём окончания анимации.
+        if (finalOrder != aiProfiles.map { it.id }) onReorderProfiles(finalOrder)
+        dragScope.launch {
+            val target = slotTopOf(id)
+            if (kotlin.math.abs(target - dragTop) > 0.5f) {
+                animate(initialValue = dragTop, targetValue = target, animationSpec = tween(140)) { v, _ ->
+                    dragTop = v
+                }
+            }
+            draggingId = null
+            dragSettling = false
+        }
     }
 
     Scaffold(
@@ -1182,81 +1348,144 @@ private fun AiModeSettingsSubScreen(
                     .testTag("ai_profiles_card")
             ) {
                 Column {
-                    aiProfiles.forEachIndexed { idx, profile ->
-                        val isSelected = profile.id == activeProfile.id
-                        Row(
-                            modifier = Modifier
-                                .fillMaxWidth()
-                                .clickable { onSelectProfile(profile.id) }
-                                .padding(horizontal = 12.dp, vertical = 10.dp)
-                                .testTag("ai_profile_item_${profile.orderNumber}"),
-                            verticalAlignment = Alignment.CenterVertically
-                        ) {
-                            RadioButton(
-                                selected = isSelected,
-                                onClick = { onSelectProfile(profile.id) }
-                            )
-                            Spacer(modifier = Modifier.width(4.dp))
-                            Column(modifier = Modifier.weight(1f)) {
-                                Text(
-                                    text = profile.name,
-                                    style = MaterialTheme.typography.bodyLarge,
-                                    fontWeight = if (isSelected) FontWeight.SemiBold else FontWeight.Medium,
-                                    color = MaterialTheme.colorScheme.onSurface,
-                                    maxLines = 1,
-                                    overflow = TextOverflow.Ellipsis
-                                )
-                                Text(
-                                    text = "${profile.provider.displayName} • ${profile.modelId}",
-                                    style = MaterialTheme.typography.bodySmall,
-                                    color = MaterialTheme.colorScheme.onSurfaceVariant,
-                                    maxLines = 1,
-                                    overflow = TextOverflow.Ellipsis
-                                )
-                                Text(
-                                    text = if (profile.apiKey.isNotBlank()) "API-ключ: ••••${profile.apiKey.takeLast(4)}" else "API-ключ не указан",
-                                    fontSize = 11.sp,
-                                    color = if (profile.apiKey.isNotBlank()) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.onSurfaceVariant.copy(alpha = 0.7f)
-                                )
+                    shownProfiles.forEachIndexed { idx, profile ->
+                        // key: строка (и её жест) едет вместе с профилем при перестановке, а не остаётся на месте.
+                        key(profile.id) {
+                            val isSelected = profile.id == activeProfile.id
+                            val isDragged = draggingId == profile.id
+                            val slot = slotTopOf(profile.id)
+                            // Остальные строки плавно «расступаются»: при смене места стартуют со старой позиции.
+                            val shift = remember { Animatable(0f) }
+                            var lastSlot by remember { mutableFloatStateOf(slot) }
+                            LaunchedEffect(slot) {
+                                val delta = lastSlot - slot
+                                lastSlot = slot
+                                if (draggingId != null && draggingId != profile.id && delta != 0f) {
+                                    shift.snapTo(delta)
+                                    shift.animateTo(0f, tween(150))
+                                } else {
+                                    shift.snapTo(0f)
+                                }
                             }
-
-                            IconButton(
-                                onClick = { onEditClick(profile) },
+                            Box(
                                 modifier = Modifier
-                                    .size(44.dp)
-                                    .testTag("edit_profile_${profile.orderNumber}")
+                                    .fillMaxWidth()
+                                    .onSizeChanged { rowHeights[profile.id] = it.height }
+                                    .zIndex(if (isDragged) 1f else 0f)
+                                    .graphicsLayer {
+                                        if (isDragged) {
+                                            translationY = dragTop - slotTopOf(profile.id)
+                                            scaleX = 1.02f
+                                            scaleY = 1.02f
+                                            shadowElevation = 12.dp.toPx()
+                                            shape = RoundedCornerShape(14.dp)
+                                            clip = true
+                                        } else {
+                                            translationY = shift.value
+                                        }
+                                    }
+                                    .background(
+                                        if (isDragged) MaterialTheme.colorScheme.surfaceContainerHigh
+                                        else Color.Transparent
+                                    )
                             ) {
-                                Icon(
-                                    imageVector = Icons.Default.Edit,
-                                    contentDescription = "Редактировать профиль",
-                                    tint = MaterialTheme.colorScheme.onSurfaceVariant,
-                                    modifier = Modifier.size(20.dp)
-                                )
-                            }
+                                Column {
+                                    Row(
+                                        modifier = Modifier
+                                            .fillMaxWidth()
+                                            .clickable(enabled = draggingId == null) { onSelectProfile(profile.id) }
+                                            .holdToDrag(
+                                                key = profile.id,
+                                                enabled = canReorder,
+                                                onHoldStart = { startProfileDrag(profile.id) },
+                                                onDrag = { dy -> dragProfileBy(profile.id, dy) },
+                                                onDragEnd = { endProfileDrag() }
+                                            )
+                                            .padding(horizontal = 12.dp, vertical = 10.dp)
+                                            .testTag("ai_profile_item_${profile.orderNumber}"),
+                                        verticalAlignment = Alignment.CenterVertically
+                                    ) {
+                                        RadioButton(
+                                            selected = isSelected,
+                                            onClick = { onSelectProfile(profile.id) }
+                                        )
+                                        Spacer(modifier = Modifier.width(4.dp))
+                                        Column(modifier = Modifier.weight(1f)) {
+                                            Text(
+                                                text = profile.name,
+                                                style = MaterialTheme.typography.bodyLarge,
+                                                fontWeight = if (isSelected) FontWeight.SemiBold else FontWeight.Medium,
+                                                color = MaterialTheme.colorScheme.onSurface,
+                                                maxLines = 1,
+                                                overflow = TextOverflow.Ellipsis
+                                            )
+                                            Text(
+                                                text = "${profile.provider.displayName} • ${profile.modelId}",
+                                                style = MaterialTheme.typography.bodySmall,
+                                                color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                                maxLines = 1,
+                                                overflow = TextOverflow.Ellipsis
+                                            )
+                                            Text(
+                                                text = if (profile.apiKey.isNotBlank()) "API-ключ: ••••${profile.apiKey.takeLast(4)}" else "API-ключ не указан",
+                                                fontSize = 11.sp,
+                                                color = if (profile.apiKey.isNotBlank()) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.onSurfaceVariant.copy(alpha = 0.7f)
+                                            )
+                                        }
 
-                            IconButton(
-                                onClick = { onDeleteClick(profile.id) },
-                                modifier = Modifier
-                                    .size(44.dp)
-                                    .testTag("delete_profile_${profile.orderNumber}")
-                            ) {
-                                Icon(
-                                    imageVector = Icons.Default.DeleteOutline,
-                                    contentDescription = "Удалить профиль",
-                                    tint = MaterialTheme.colorScheme.error,
-                                    modifier = Modifier.size(20.dp)
-                                )
-                            }
-                        }
+                                        IconButton(
+                                            onClick = { onEditClick(profile) },
+                                            modifier = Modifier
+                                                .size(44.dp)
+                                                .testTag("edit_profile_${profile.orderNumber}")
+                                        ) {
+                                            Icon(
+                                                imageVector = Icons.Default.Edit,
+                                                contentDescription = "Редактировать профиль",
+                                                tint = MaterialTheme.colorScheme.onSurfaceVariant,
+                                                modifier = Modifier.size(20.dp)
+                                            )
+                                        }
 
-                        if (idx < aiProfiles.lastIndex) {
-                            HorizontalDivider(
-                                modifier = Modifier.padding(start = 52.dp, end = 16.dp),
-                                color = MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.5f)
-                            )
+                                        IconButton(
+                                            onClick = { onDeleteClick(profile.id) },
+                                            modifier = Modifier
+                                                .size(44.dp)
+                                                .testTag("delete_profile_${profile.orderNumber}")
+                                        ) {
+                                            Icon(
+                                                imageVector = Icons.Default.DeleteOutline,
+                                                contentDescription = "Удалить профиль",
+                                                tint = MaterialTheme.colorScheme.error,
+                                                modifier = Modifier.size(20.dp)
+                                            )
+                                        }
+                                    }
+
+                                    if (idx < shownProfiles.lastIndex) {
+                                        HorizontalDivider(
+                                            modifier = Modifier.padding(start = 52.dp, end = 16.dp),
+                                            color = MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.5f)
+                                        )
+                                    }
+                                }
+                            }
                         }
                     }
                 }
+            }
+
+            if (canReorder) {
+                Text(
+                    text = when (activeLanguage) {
+                        AppLanguage.RU -> "Чтобы изменить порядок, удерживайте профиль секунду и перетащите его."
+                        AppLanguage.EN -> "To change the order, press and hold a profile for a second, then drag it."
+                        AppLanguage.ES -> "Para cambiar el orden, mantén pulsado un perfil un segundo y arrástralo."
+                    },
+                    style = MaterialTheme.typography.bodySmall,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                    modifier = Modifier.padding(horizontal = 8.dp)
+                )
             }
 
             FilledTonalButton(
@@ -1285,15 +1514,18 @@ private fun AiModeSettingsSubScreen(
 @OptIn(ExperimentalLayoutApi::class)
 @Composable
 private fun AiProfileModalDialog(
+    activeLanguage: AppLanguage,
     title: String,
     orderNumber: Int,
     initialName: String,
     initialProvider: AiProvider,
     initialApiKey: String,
     initialModel: String,
+    initialFetchedModels: List<String>,
     onFetchModels: suspend (AiProvider, String) -> com.example.quizapp.data.ai.FetchModelsResult,
+    onModelsFetched: ((AiProvider, List<String>) -> Unit)?,
     onDismiss: () -> Unit,
-    onConfirm: (name: String, provider: AiProvider, apiKey: String, modelId: String) -> Unit
+    onConfirm: (name: String, provider: AiProvider, apiKey: String, modelId: String, fetchedModels: List<String>) -> Unit
 ) {
     val coroutineScope = rememberCoroutineScope()
     var profileName by remember { mutableStateOf(initialName) }
@@ -1301,16 +1533,41 @@ private fun AiProfileModalDialog(
     var apiKey by remember { mutableStateOf(initialApiKey) }
     var isKeyVisible by remember { mutableStateOf(false) }
     var selectedModel by remember { mutableStateOf(initialModel) }
-    var availableModels by remember { mutableStateOf(initialProvider.availableModels) }
+    // Списки моделей, загруженные с сервера, по провайдерам. Для профиля сюда сразу попадает
+    // сохранённый в данных приложения список, поэтому после повторного открытия диалога
+    // выбранная с сервера модель остаётся обычным выбором из списка, а не «Другой моделью».
+    var fetchedByProvider by remember {
+        mutableStateOf<Map<AiProvider, List<String>>>(
+            if (initialFetchedModels.isNotEmpty()) mapOf(initialProvider to initialFetchedModels)
+            else emptyMap()
+        )
+    }
+    fun modelsFor(provider: AiProvider): List<String> =
+        fetchedByProvider[provider]?.takeIf { it.isNotEmpty() } ?: provider.availableModels
+
+    // Модель, которой нет в списке (загруженном или встроенном), — это «Другая модель».
+    var isCustomModel by remember {
+        mutableStateOf(
+            initialModel.isNotBlank() &&
+                initialModel !in (initialFetchedModels.ifEmpty { initialProvider.availableModels })
+        )
+    }
+    var lastProvider by remember { mutableStateOf(initialProvider) }
+    var availableModels by remember {
+        mutableStateOf(initialFetchedModels.ifEmpty { initialProvider.availableModels })
+    }
     var isLoadingModels by remember { mutableStateOf(false) }
     var loadStatusText by remember { mutableStateOf<String?>(null) }
     var isLoadError by remember { mutableStateOf(false) }
     var isModelDropdownOpen by remember { mutableStateOf(false) }
 
     LaunchedEffect(selectedProvider) {
-        availableModels = selectedProvider.availableModels
-        if (selectedModel !in availableModels) {
+        availableModels = modelsFor(selectedProvider)
+        if (selectedProvider != lastProvider) {
+            // Провайдера сменили вручную — модель прежнего провайдера не подходит.
             selectedModel = selectedProvider.defaultModel
+            isCustomModel = false
+            lastProvider = selectedProvider
         }
         loadStatusText = "Доступно моделей: ${availableModels.size}"
         isLoadError = false
@@ -1493,7 +1750,13 @@ private fun AiProfileModalDialog(
                                 when (result) {
                                     is com.example.quizapp.data.ai.FetchModelsResult.Success -> {
                                         availableModels = result.models
-                                        if (selectedModel !in result.models) {
+                                        // Сохраняем в данные приложения (а не только в память диалога).
+                                        fetchedByProvider = fetchedByProvider + (selectedProvider to result.models)
+                                        onModelsFetched?.invoke(selectedProvider, result.models)
+                                        if (isCustomModel) {
+                                            // Своя модель остаётся как есть; если она нашлась в списке — это обычный выбор.
+                                            if (selectedModel in result.models) isCustomModel = false
+                                        } else if (selectedModel !in result.models) {
                                             selectedModel = result.models.firstOrNull() ?: selectedProvider.defaultModel
                                         }
                                         loadStatusText = "Найдено моделей: ${result.count}"
@@ -1546,13 +1809,18 @@ private fun AiProfileModalDialog(
                             verticalAlignment = Alignment.CenterVertically
                         ) {
                             Text(
-                                text = selectedModel.ifBlank { selectedProvider.defaultModel },
+                                text = if (isCustomModel) {
+                                    QuizStrings.anotherModel(activeLanguage)
+                                } else {
+                                    selectedModel.ifBlank { selectedProvider.defaultModel }
+                                },
                                 fontSize = 14.sp,
                                 fontWeight = FontWeight.SemiBold,
-                                color = MaterialTheme.colorScheme.onSurface
+                                color = MaterialTheme.colorScheme.onSurface,
+                                modifier = Modifier.weight(1f)
                             )
                             Text(
-                                text = "Выбрать (${availableModels.size}) ▼",
+                                text = QuizStrings.selectModelAction(activeLanguage, availableModels.size),
                                 fontSize = 12.sp,
                                 color = MaterialTheme.colorScheme.primary,
                                 fontWeight = FontWeight.Bold
@@ -1565,22 +1833,69 @@ private fun AiProfileModalDialog(
                         onDismissRequest = { isModelDropdownOpen = false },
                         modifier = Modifier.heightIn(max = 260.dp)
                     ) {
+                        // Первая строка — своя модель: список провайдера может быть неполным.
+                        DropdownMenuItem(
+                            text = {
+                                Text(
+                                    text = QuizStrings.anotherModel(activeLanguage),
+                                    fontWeight = if (isCustomModel) FontWeight.Bold else FontWeight.Normal,
+                                    color = if (isCustomModel) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.onSurface
+                                )
+                            },
+                            leadingIcon = {
+                                Icon(
+                                    imageVector = Icons.Default.Edit,
+                                    contentDescription = null,
+                                    modifier = Modifier.size(18.dp),
+                                    tint = if (isCustomModel) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.onSurfaceVariant
+                                )
+                            },
+                            onClick = {
+                                isCustomModel = true
+                                isModelDropdownOpen = false
+                            },
+                            modifier = Modifier.testTag("model_option_custom")
+                        )
+                        HorizontalDivider()
                         availableModels.forEach { modelOption ->
+                            val isSelected = !isCustomModel && modelOption == selectedModel
                             DropdownMenuItem(
                                 text = {
                                     Text(
                                         text = modelOption,
-                                        fontWeight = if (modelOption == selectedModel) FontWeight.Bold else FontWeight.Normal,
-                                        color = if (modelOption == selectedModel) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.onSurface
+                                        fontWeight = if (isSelected) FontWeight.Bold else FontWeight.Normal,
+                                        color = if (isSelected) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.onSurface
                                     )
                                 },
                                 onClick = {
                                     selectedModel = modelOption
+                                    isCustomModel = false
                                     isModelDropdownOpen = false
                                 }
                             )
                         }
                     }
+                }
+
+                if (isCustomModel) {
+                    OutlinedTextField(
+                        value = selectedModel,
+                        onValueChange = { selectedModel = it },
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .testTag("custom_model_input"),
+                        label = { Text(QuizStrings.modelIdLabel(activeLanguage)) },
+                        placeholder = {
+                            Text(
+                                if (selectedProvider == AiProvider.OPENROUTER) "openai/gpt-4o-mini" else selectedProvider.defaultModel
+                            )
+                        },
+                        supportingText = { Text(QuizStrings.modelIdSupporting(activeLanguage)) },
+                        singleLine = true,
+                        keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Uri),
+                        shape = RoundedCornerShape(12.dp),
+                        colors = textFieldColors
+                    )
                 }
 
                 Row(
@@ -1604,7 +1919,8 @@ private fun AiProfileModalDialog(
                                 finalName,
                                 selectedProvider,
                                 apiKey.trim(),
-                                selectedModel.trim().ifBlank { selectedProvider.defaultModel }
+                                selectedModel.trim().ifBlank { selectedProvider.defaultModel },
+                                fetchedByProvider[selectedProvider].orEmpty()
                             )
                         },
                         shape = RoundedCornerShape(12.dp),
