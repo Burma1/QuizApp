@@ -215,9 +215,9 @@ class QuizRepository(private val context: Context) {
         ReviewQueue.sessionCards(currentReviewSnapshot(nowMs), moduleId)
 
     /**
-     * «Убрать из повторений»: снимает у всех карточек модуля назначенные повторения и обнуляет
-     * прогресс заучивания — для приложения это значит, что модуль ещё ни разу не заучивали.
-     * Сам модуль, его карточки (текст, картинки) и пометки «звёздочка» остаются на месте.
+     * «Убрать из повторений»: снимает у всех карточек модуля назначенные повторения (даты и пометку
+     * «повторить»), так что модуль пропадает из «Требуют повторения» и уведомлений. Прогресс изучения
+     * (статусы «изучено/усвоено», счётчики, коэффициенты SM-2) остаётся — его видно в приложении.
      * Если пользователь снова откроет «Заучивание» и начнёт отвечать, повторения назначатся заново.
      *
      * @return false, если модуль не найден.
@@ -227,37 +227,24 @@ class QuizRepository(private val context: Context) {
         val mIdx = current.indexOfFirst { it.id == moduleId }
         if (mIdx < 0) return false
         val mod = current[mIdx]
-        current[mIdx] = mod.copy(cards = mod.cards.map { resetCardStudyProgress(it) })
+        current[mIdx] = mod.copy(cards = mod.cards.map { clearCardReviewSchedule(it) })
         _modules.value = current
         persistCardProgress(current)
         persistCustomModules(current.filter { !it.id.startsWith("seed_") })
         persistModifiedSeedModules(current.filter { it.id.startsWith("seed_") })
-
-        val totalMasteredAcrossAll = current.sumOf { m -> m.cards.count { it.status == CardMasteryStatus.MASTERED } }
-        val updatedStats = _userStats.value.copy(totalCardsLearned = totalMasteredAcrossAll)
-        _userStats.value = updatedStats
-        persistUserStats(updatedStats)
         return true
     }
 
-    /** Карточка «как новая»: прогресс и расписание обнулены, остаётся только пометка «звёздочка». */
-    private fun resetCardStudyProgress(card: Flashcard): Flashcard = card.copy(
-        isMastered = false,
-        masteryScore = 0,
-        reviewCount = 0,
-        needsReview = false,
-        lastStudiedTimestamp = 0L,
-        easeFactor = SpacedRepetitionEngine.DEFAULT_EASE_FACTOR,
-        intervalDays = 0,
-        repetitions = 0,
-        lapses = 0,
-        nextReviewTimestamp = 0L
+    /** Убирает только расписание повторений карточки; прогресс изучения не трогает. */
+    private fun clearCardReviewSchedule(card: Flashcard): Flashcard = card.copy(
+        nextReviewTimestamp = 0L,
+        needsReview = false
     )
 
     /**
      * Раньше «Убрать из повторений» лишь прятало модуль из очереди (список id хранился отдельно),
      * а расписание карточек оставалось. Теперь такого раздела нет: для модулей из старого списка
-     * делаем то же, что и новая кнопка, и удаляем сам список.
+     * снимаем у них расписание так же, как это делает новая кнопка, и удаляем сам список.
      */
     private fun migrateLegacyReviewExclusions() {
         val raw = prefs.getString(LEGACY_REVIEW_EXCLUDED_KEY, null) ?: return

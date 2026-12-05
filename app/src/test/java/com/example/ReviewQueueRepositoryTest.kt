@@ -301,45 +301,50 @@ class ReviewQueueRepositoryTest {
     }
 
     @Test
-    fun `removing a module from review clears its schedule as if it was never studied`() {
+    fun `removing a module from review clears the schedule but keeps study progress`() {
         val t0 = System.currentTimeMillis()
         val repo = QuizRepository(context)
         repo.saveModule(customModule("rm_a", 2))
         repo.saveModule(customModule("rm_b", 1))
-        repo.updateCardReview("rm_a", "rm_a-c1", AnkiGrade.GOOD, nowMs = t0)
+        repo.updateCardReview("rm_a", "rm_a-c1", AnkiGrade.EASY, nowMs = t0)
         repo.updateCardReview("rm_a", "rm_a-c2", AnkiGrade.AGAIN, nowMs = t0)
         repo.updateCardReview("rm_b", "rm_b-c1", AnkiGrade.GOOD, nowMs = t0)
         repo.toggleCardStarred("rm_a", "rm_a-c1")
+        val beforeA1 = repo.card("rm_a", "rm_a-c1")
+        val beforeA2 = repo.card("rm_a", "rm_a-c2")
+        val progressBefore = repo.modules.value.first { it.id == "rm_a" }.completionPercent
 
         assertTrue(repo.removeModuleFromReview("rm_a"))
 
+        // Расписание и пометка «повторить» сняты.
         listOf("rm_a-c1", "rm_a-c2").forEach { id ->
             val c = repo.card("rm_a", id)
             assertEquals(0L, c.nextReviewTimestamp)
-            assertEquals(0, c.intervalDays)
-            assertEquals(0, c.repetitions)
-            assertEquals(0, c.lapses)
-            assertEquals(0, c.reviewCount)
-            assertEquals(0L, c.lastStudiedTimestamp)
-            assertEquals(0, c.masteryScore)
             assertFalse(c.needsReview)
-            assertEquals(CardMasteryStatus.NOT_STUDIED, c.status)
         }
-        // Звёздочка и сам модуль остаются.
-        assertTrue(repo.card("rm_a", "rm_a-c1").isStarred)
-        assertEquals(2, repo.modules.value.first { it.id == "rm_a" }.cards.size)
+        // Прогресс на месте.
+        val a1 = repo.card("rm_a", "rm_a-c1")
+        val a2 = repo.card("rm_a", "rm_a-c2")
+        assertEquals(CardMasteryStatus.MASTERED, a1.status)
+        assertEquals(beforeA1.masteryScore, a1.masteryScore)
+        assertEquals(beforeA1.reviewCount, a1.reviewCount)
+        assertEquals(beforeA1.lastStudiedTimestamp, a1.lastStudiedTimestamp)
+        assertEquals(beforeA1.intervalDays, a1.intervalDays)
+        assertEquals(beforeA1.easeFactor, a1.easeFactor, 0.0001f)
+        assertTrue(a1.isStarred)
+        assertEquals(beforeA2.lapses, a2.lapses)
+        assertEquals(progressBefore, repo.modules.value.first { it.id == "rm_a" }.completionPercent)
 
         // В очереди модуля больше нет, а соседний модуль не задет.
         val snapshot = repo.currentReviewSnapshot(nowMs = t0 + 30 * day)
         assertEquals(0, snapshot.dueCardsIn("rm_a"))
         assertEquals(1, snapshot.dueCardsIn("rm_b"))
-        assertEquals(2, snapshot.statsFor("rm_a").newCount)
 
-        // Сброс переживает перезапуск приложения.
+        // Всё это переживает перезапуск приложения.
         val reloaded = QuizRepository(context)
         assertEquals(0L, reloaded.card("rm_a", "rm_a-c1").nextReviewTimestamp)
+        assertEquals(CardMasteryStatus.MASTERED, reloaded.card("rm_a", "rm_a-c1").status)
         assertEquals(0, reloaded.currentReviewSnapshot(nowMs = t0 + 30 * day).dueCardsIn("rm_a"))
-        assertTrue(reloaded.card("rm_a", "rm_a-c1").isStarred)
     }
 
     @Test
@@ -350,15 +355,16 @@ class ReviewQueueRepositoryTest {
         repo.updateCardReview("rm_again", "rm_again-c1", AnkiGrade.GOOD, nowMs = t0)
         repo.removeModuleFromReview("rm_again")
         assertEquals(0L, repo.card("rm_again", "rm_again-c1").nextReviewTimestamp)
+        assertEquals(0, repo.currentReviewSnapshot(nowMs = t0 + 100 * day).dueCardsIn("rm_again"))
 
         repo.updateCardReview("rm_again", "rm_again-c1", AnkiGrade.GOOD, nowMs = t0 + day)
 
-        assertEquals(t0 + 2 * day, repo.card("rm_again", "rm_again-c1").nextReviewTimestamp)
-        assertEquals(1, repo.currentReviewSnapshot(nowMs = t0 + 3 * day).dueCardsIn("rm_again"))
+        assertTrue(repo.card("rm_again", "rm_again-c1").nextReviewTimestamp > t0 + day)
+        assertEquals(1, repo.currentReviewSnapshot(nowMs = t0 + 100 * day).dueCardsIn("rm_again"))
     }
 
     @Test
-    fun `old list of excluded modules is migrated into a schedule reset`() {
+    fun `old list of excluded modules is migrated into a schedule clear`() {
         val t0 = System.currentTimeMillis()
         val repo = QuizRepository(context)
         repo.saveModule(customModule("legacy_a", 1))
@@ -371,6 +377,7 @@ class ReviewQueueRepositoryTest {
         val reloaded = QuizRepository(context)
 
         assertEquals(0L, reloaded.card("legacy_a", "legacy_a-c1").nextReviewTimestamp)
+        assertEquals(1, reloaded.card("legacy_a", "legacy_a-c1").masteryScore) // прогресс сохранён
         assertTrue(reloaded.card("legacy_b", "legacy_b-c1").nextReviewTimestamp > 0L)
         assertEquals(
             null,

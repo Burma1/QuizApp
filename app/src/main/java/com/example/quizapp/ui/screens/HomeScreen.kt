@@ -1434,7 +1434,7 @@ private fun PagerDots(state: PagerState, count: Int, modifier: Modifier = Modifi
     }
 }
 
-/** Подтверждение «Убрать из повторений»: расписание и прогресс заучивания модуля сбрасываются. */
+/** Подтверждение «Убрать из повторений»: у модуля снимаются назначенные повторения, прогресс остаётся. */
 @Composable
 private fun RemoveFromReviewDialog(
     moduleTitle: String,
@@ -1456,9 +1456,9 @@ private fun RemoveFromReviewDialog(
         text = {
             Text(
                 text = when (language) {
-                    AppLanguage.RU -> "У модуля «$moduleTitle» будут сняты все назначенные повторения и сброшен прогресс заучивания — как будто вы его ещё не заучивали. Карточки останутся на месте. Повторения назначатся снова, когда вы откроете «Заучивание» и начнёте учить."
-                    AppLanguage.EN -> "All scheduled reviews for “$moduleTitle” will be cleared and its study progress reset, as if you had never studied it. The cards stay as they are. Reviews are scheduled again when you open Learn and start studying."
-                    AppLanguage.ES -> "Se quitarán todos los repasos programados de «$moduleTitle» y se reiniciará su progreso, como si nunca lo hubieras estudiado. Las tarjetas se conservan. Los repasos se programan de nuevo cuando abras Aprender y empieces a estudiar."
+                    AppLanguage.RU -> "У модуля «$moduleTitle» будут сняты все назначенные повторения: он пропадёт из «Требуют повторения» и уведомлений. Прогресс изучения и карточки останутся. Повторения назначатся снова, когда вы откроете «Заучивание» и начнёте учить."
+                    AppLanguage.EN -> "All scheduled reviews for “$moduleTitle” will be cleared: it will disappear from “Needs review” and notifications. Your study progress and cards stay. Reviews are scheduled again when you open Learn and start studying."
+                    AppLanguage.ES -> "Se quitarán todos los repasos programados de «$moduleTitle»: dejará de aparecer en «Requieren repaso» y en los avisos. Tu progreso y las tarjetas se conservan. Los repasos se programan de nuevo cuando abras Aprender y empieces a estudiar."
                 },
                 style = MaterialTheme.typography.bodyMedium
             )
