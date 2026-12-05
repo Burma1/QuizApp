@@ -158,6 +158,31 @@ object SpacedRepetitionEngine {
     }
 
     /**
+     * Ответ в режиме «Хорошо подготовиться к экзамену»: меняется только прогресс изучения
+     * (балл усвоения, счётчик ответов, время последнего ответа). Расписание интервальных повторений
+     * (nextReviewTimestamp, intervalDays, repetitions, lapses, easeFactor) и флаг needsReview
+     * НЕ трогаются — поэтому карточка не попадает в «Требуют повторения» из-за подготовки к экзамену.
+     */
+    fun applyExamPrepReview(
+        card: Flashcard,
+        grade: AnkiGrade,
+        nowMs: Long = System.currentTimeMillis()
+    ): Flashcard {
+        val base = sanitize(card)
+        val newScore = if (grade == AnkiGrade.AGAIN) {
+            0
+        } else {
+            (base.masteryScore + if (grade == AnkiGrade.EASY) 2 else 1).coerceAtMost(2)
+        }
+        return base.copy(
+            masteryScore = newScore,
+            isMastered = newScore >= 2,
+            reviewCount = base.reviewCount + 1,
+            lastStudiedTimestamp = nowMs.coerceAtLeast(0L)
+        )
+    }
+
+    /**
      * Через сколько миллисекунд карточка снова появится в очереди, если оценить её [grade] прямо сейчас.
      * Нужен для подписей на кнопках оценки («10 мин», «1 д», «4 д»…); сама карточка не изменяется.
      */

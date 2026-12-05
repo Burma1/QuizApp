@@ -300,6 +300,142 @@ class ReviewQueueRepositoryTest {
         assertEquals(2, session.size)
     }
 
+    @Test
+    fun `removing a module from review clears its schedule as if it was never studied`() {
+        val t0 = System.currentTimeMillis()
+        val repo = QuizRepository(context)
+        repo.saveModule(customModule("rm_a", 2))
+        repo.saveModule(customModule("rm_b", 1))
+        repo.updateCardReview("rm_a", "rm_a-c1", AnkiGrade.GOOD, nowMs = t0)
+        repo.updateCardReview("rm_a", "rm_a-c2", AnkiGrade.AGAIN, nowMs = t0)
+        repo.updateCardReview("rm_b", "rm_b-c1", AnkiGrade.GOOD, nowMs = t0)
+        repo.toggleCardStarred("rm_a", "rm_a-c1")
+
+        assertTrue(repo.removeModuleFromReview("rm_a"))
+
+        listOf("rm_a-c1", "rm_a-c2").forEach { id ->
+            val c = repo.card("rm_a", id)
+            assertEquals(0L, c.nextReviewTimestamp)
+            assertEquals(0, c.intervalDays)
+            assertEquals(0, c.repetitions)
+            assertEquals(0, c.lapses)
+            assertEquals(0, c.reviewCount)
+            assertEquals(0L, c.lastStudiedTimestamp)
+            assertEquals(0, c.masteryScore)
+            assertFalse(c.needsReview)
+            assertEquals(CardMasteryStatus.NOT_STUDIED, c.status)
+        }
+        // Звёздочка и сам модуль остаются.
+        assertTrue(repo.card("rm_a", "rm_a-c1").isStarred)
+        assertEquals(2, repo.modules.value.first { it.id == "rm_a" }.cards.size)
+
+        // В очереди модуля больше нет, а соседний модуль не задет.
+        val snapshot = repo.currentReviewSnapshot(nowMs = t0 + 30 * day)
+        assertEquals(0, snapshot.dueCardsIn("rm_a"))
+        assertEquals(1, snapshot.dueCardsIn("rm_b"))
+        assertEquals(2, snapshot.statsFor("rm_a").newCount)
+
+        // Сброс переживает перезапуск приложения.
+        val reloaded = QuizRepository(context)
+        assertEquals(0L, reloaded.card("rm_a", "rm_a-c1").nextReviewTimestamp)
+        assertEquals(0, reloaded.currentReviewSnapshot(nowMs = t0 + 30 * day).dueCardsIn("rm_a"))
+        assertTrue(reloaded.card("rm_a", "rm_a-c1").isStarred)
+    }
+
+    @Test
+    fun `studying again after removal schedules the review again`() {
+        val t0 = System.currentTimeMillis()
+        val repo = QuizRepository(context)
+        repo.saveModule(customModule("rm_again", 1))
+        repo.updateCardReview("rm_again", "rm_again-c1", AnkiGrade.GOOD, nowMs = t0)
+        repo.removeModuleFromReview("rm_again")
+        assertEquals(0L, repo.card("rm_again", "rm_again-c1").nextReviewTimestamp)
+
+        repo.updateCardReview("rm_again", "rm_again-c1", AnkiGrade.GOOD, nowMs = t0 + day)
+
+        assertEquals(t0 + 2 * day, repo.card("rm_again", "rm_again-c1").nextReviewTimestamp)
+        assertEquals(1, repo.currentReviewSnapshot(nowMs = t0 + 3 * day).dueCardsIn("rm_again"))
+    }
+
+    @Test
+    fun `old list of excluded modules is migrated into a schedule reset`() {
+        val t0 = System.currentTimeMillis()
+        val repo = QuizRepository(context)
+        repo.saveModule(customModule("legacy_a", 1))
+        repo.saveModule(customModule("legacy_b", 1))
+        repo.updateCardReview("legacy_a", "legacy_a-c1", AnkiGrade.GOOD, nowMs = t0)
+        repo.updateCardReview("legacy_b", "legacy_b-c1", AnkiGrade.GOOD, nowMs = t0)
+        context.getSharedPreferences("quizapp_prefs", Context.MODE_PRIVATE).edit()
+            .putString("review_excluded_ids_json", "[\"legacy_a\"]").commit()
+
+        val reloaded = QuizRepository(context)
+
+        assertEquals(0L, reloaded.card("legacy_a", "legacy_a-c1").nextReviewTimestamp)
+        assertTrue(reloaded.card("legacy_b", "legacy_b-c1").nextReviewTimestamp > 0L)
+        assertEquals(
+            null,
+            context.getSharedPreferences("quizapp_prefs", Context.MODE_PRIVATE).getString("review_excluded_ids_json", null)
+        )
+    }
+
+    @Test
+    fun `exam prep answers do not schedule a review or flag the card as needing review`() {
+        val t0 = System.currentTimeMillis()
+        val repo = QuizRepository(context)
+        repo.saveModule(customModule("exam", 2))
+
+        repo.updateCardReview("exam", "exam-c1", AnkiGrade.GOOD, nowMs = t0, scheduleReview = false)
+        repo.updateCardReview("exam", "exam-c2", AnkiGrade.AGAIN, nowMs = t0, scheduleReview = false)
+
+        val right = repo.card("exam", "exam-c1")
+        val wrong = repo.card("exam", "exam-c2")
+        listOf(right, wrong).forEach { c ->
+            assertEquals(0L, c.nextReviewTimestamp)
+            assertEquals(0, c.intervalDays)
+            assertEquals(0, c.lapses)
+            assertFalse(c.needsReview)
+            assertEquals(1, c.reviewCount)
+        }
+        assertEquals(1, right.masteryScore) // прогресс изучения при этом считается
+        assertEquals(0, wrong.masteryScore)
+
+        // Даже через месяц в «Требуют повторения» ничего нет — ни до, ни после перезапуска.
+        assertEquals(0, repo.currentReviewSnapshot(nowMs = t0 + 30 * day).dueCardsIn("exam"))
+        val reloaded = QuizRepository(context)
+        assertEquals(0, reloaded.currentReviewSnapshot(nowMs = t0 + 30 * day).dueCardsIn("exam"))
+        assertEquals(1, reloaded.card("exam", "exam-c1").masteryScore)
+    }
+
+    @Test
+    fun `exam prep leaves an existing memorize schedule untouched`() {
+        val t0 = System.currentTimeMillis()
+        val repo = QuizRepository(context)
+        repo.saveModule(customModule("exam_keep", 1))
+        repo.updateCardReview("exam_keep", "exam_keep-c1", AnkiGrade.GOOD, nowMs = t0)
+        val scheduled = repo.card("exam_keep", "exam_keep-c1")
+
+        repo.updateCardReview("exam_keep", "exam_keep-c1", AnkiGrade.AGAIN, nowMs = t0 + 1000, scheduleReview = false)
+
+        val after = repo.card("exam_keep", "exam_keep-c1")
+        assertEquals(scheduled.nextReviewTimestamp, after.nextReviewTimestamp)
+        assertEquals(scheduled.intervalDays, after.intervalDays)
+        assertEquals(scheduled.repetitions, after.repetitions)
+        assertEquals(scheduled.lapses, after.lapses)
+        assertEquals(scheduled.easeFactor, after.easeFactor, 0.0001f)
+        assertFalse(after.needsReview)
+    }
+
+    @Test
+    fun `memorize mode still schedules reviews`() {
+        val t0 = System.currentTimeMillis()
+        val repo = QuizRepository(context)
+        repo.saveModule(customModule("memo", 1))
+
+        repo.updateCardReview("memo", "memo-c1", AnkiGrade.GOOD, nowMs = t0, scheduleReview = true)
+
+        assertEquals(t0 + day, repo.card("memo", "memo-c1").nextReviewTimestamp)
+    }
+
     private fun com.example.quizapp.data.algorithm.ReviewSnapshot.dueCardsIn(moduleId: String): Int =
         dueCards.count { it.moduleId == moduleId }
 }

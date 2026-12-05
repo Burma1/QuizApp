@@ -164,29 +164,26 @@ object ReviewQueue {
 
     /**
      * Строит снимок очереди по ВСЕМ модулям за один проход.
-     * [excludedModuleIds] — модули, убранные пользователем из повторений: их карточки не попадают в очередь
-     * (dueCards / dueModules) и не задают ближайший срок; статистика самого модуля при этом считается как обычно.
      */
-    fun build(modules: List<StudyModule>, nowMs: Long, excludedModuleIds: Set<String> = emptySet()): ReviewSnapshot {
+    fun build(modules: List<StudyModule>, nowMs: Long): ReviewSnapshot {
         val due = ArrayList<DueCard>()
         val summaries = ArrayList<DueModuleSummary>()
         val stats = HashMap<String, ModuleReviewStats>(modules.size * 2)
         var nextFuture: Long? = null
 
         for (mod in modules) {
-            val excluded = mod.id in excludedModuleIds
             var dueInModule = 0
             var n = 0
             var l = 0
             var w = 0
             for (card in mod.cards) {
-                if (!excluded && card.nextReviewTimestamp > nowMs && (nextFuture == null || card.nextReviewTimestamp < nextFuture)) {
+                if (card.nextReviewTimestamp > nowMs && (nextFuture == null || card.nextReviewTimestamp < nextFuture)) {
                     nextFuture = card.nextReviewTimestamp
                 }
                 when (categoryOf(card, nowMs)) {
                     CardStudyCategory.DUE -> {
                         dueInModule++
-                        if (!excluded) due.add(
+                        due.add(
                             DueCard(
                                 card = if (card.moduleId == mod.id) card else card.copy(moduleId = mod.id),
                                 moduleId = mod.id,
@@ -204,7 +201,7 @@ object ReviewQueue {
                 }
             }
             stats[mod.id] = ModuleReviewStats(newCount = n, learningCount = l, dueCount = dueInModule, waitingCount = w)
-            if (dueInModule > 0 && !excluded) {
+            if (dueInModule > 0) {
                 summaries.add(
                     DueModuleSummary(
                         moduleId = mod.id,

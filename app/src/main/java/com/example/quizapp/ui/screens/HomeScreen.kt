@@ -123,11 +123,8 @@ fun HomeScreen(
     onDeleteModule: (String) -> Unit,
     /** Очередь интервальных повторений по всем модулям (единый источник — репозиторий). */
     reviewSnapshot: ReviewSnapshot = ReviewSnapshot(),
-    /** Модули, убранные пользователем из повторений (до тех пор, пока он сам их не вернёт). */
-    excludedReviewModuleIds: Set<String> = emptySet(),
-    onExcludeReviewModule: (String) -> Unit = {},
-    onRestoreReviewModule: (String) -> Unit = {},
-    onRestoreAllReviewModules: () -> Unit = {},
+    /** «Убрать из повторений»: у модуля снимаются назначенные повторения (как будто его не заучивали). */
+    onRemoveModuleFromReview: (String) -> Unit = {},
     /** Старт сессии повторения: null — карточки из всех модулей, иначе — из одного модуля. */
     onStartReview: (String?) -> Unit = {}
 ) {
@@ -164,10 +161,7 @@ fun HomeScreen(
             onOpenSettings = onOpenSettings,
             onDeleteModule = onDeleteModule,
             reviewSnapshot = reviewSnapshot,
-            excludedReviewModuleIds = excludedReviewModuleIds,
-            onExcludeReviewModule = onExcludeReviewModule,
-            onRestoreReviewModule = onRestoreReviewModule,
-            onRestoreAllReviewModules = onRestoreAllReviewModules,
+            onRemoveModuleFromReview = onRemoveModuleFromReview,
             onStartReview = onStartReview,
             listState = homeListState,
             onOpenSearch = { isSearchActive = true }
@@ -191,10 +185,7 @@ private fun HomeContent(
     onOpenSettings: () -> Unit,
     onDeleteModule: (String) -> Unit,
     reviewSnapshot: ReviewSnapshot,
-    excludedReviewModuleIds: Set<String>,
-    onExcludeReviewModule: (String) -> Unit,
-    onRestoreReviewModule: (String) -> Unit,
-    onRestoreAllReviewModules: () -> Unit,
+    onRemoveModuleFromReview: (String) -> Unit,
     onStartReview: (String?) -> Unit,
     listState: LazyListState,
     onOpenSearch: () -> Unit
@@ -215,27 +206,20 @@ private fun HomeContent(
         userModules.take(3)
     }
 
-    // Модули с наступившим сроком повторения приходят готовыми из ReviewSnapshot (без расчётов в UI);
-    // убранные пользователем из повторений в снимок уже не попадают. Листаются страницами по 5 штук.
-    val excludedModules = remember(modules, excludedReviewModuleIds) {
-        modules.filter { it.id in excludedReviewModuleIds }
-    }
-    var showExcludedDialog by remember { mutableStateOf(false) }
-    if (showExcludedDialog) {
-        ExcludedReviewDialog(
-            modules = excludedModules,
+    // Модули с наступившим сроком повторения приходят готовыми из ReviewSnapshot (без расчётов в UI).
+    // Листаются страницами по 5 штук.
+    // «Убрать из повторений» снимает расписание модуля целиком, поэтому спрашиваем подтверждение.
+    var moduleToRemoveFromReview by remember { mutableStateOf<DueModuleSummary?>(null) }
+    moduleToRemoveFromReview?.let { target ->
+        RemoveFromReviewDialog(
+            moduleTitle = target.moduleTitle,
             language = activeLanguage,
-            onRestore = { onRestoreReviewModule(it) },
-            onRestoreAll = {
-                onRestoreAllReviewModules()
-                showExcludedDialog = false
+            onConfirm = {
+                onRemoveModuleFromReview(target.moduleId)
+                moduleToRemoveFromReview = null
             },
-            onDismiss = { showExcludedDialog = false }
+            onDismiss = { moduleToRemoveFromReview = null }
         )
-    }
-    // Список опустел (вернули последний модуль) — закрываем окно.
-    LaunchedEffect(excludedModules.isEmpty()) {
-        if (excludedModules.isEmpty()) showExcludedDialog = false
     }
 
     // «Недавние» — по последним открытым/изученным модулям, а не по порядку добавления
@@ -642,7 +626,7 @@ private fun HomeContent(
                                         reviewLabel = s.needsReviewLabel,
                                         hideLabel = hideLabel,
                                         onOpen = { onStartReview(summary.moduleId) },
-                                        onHide = { onExcludeReviewModule(summary.moduleId) }
+                                        onHide = { moduleToRemoveFromReview = summary }
                                     )
                                 }
                             }
@@ -652,41 +636,6 @@ private fun HomeContent(
                             PagerDots(state = reviewPagerState, count = reviewPages.size)
                         }
 
-                    }
-
-                    // Убранные из повторений модули: строка видна всегда (даже когда повторять нечего),
-                    // чтобы их можно было вернуть.
-                    if (excludedModules.isNotEmpty()) {
-                        Row(
-                            modifier = Modifier.fillMaxWidth(),
-                            verticalAlignment = Alignment.CenterVertically
-                        ) {
-                            Text(
-                                text = when (activeLanguage) {
-                                    AppLanguage.RU -> "Убрано из повторений: ${excludedModules.size}"
-                                    AppLanguage.EN -> "Removed from reviews: ${excludedModules.size}"
-                                    AppLanguage.ES -> "Quitados de repasos: ${excludedModules.size}"
-                                },
-                                style = MaterialTheme.typography.bodySmall,
-                                color = MaterialTheme.colorScheme.onSurfaceVariant,
-                                modifier = Modifier
-                                    .weight(1f)
-                                    .padding(start = 4.dp)
-                            )
-                            TextButton(
-                                onClick = { showExcludedDialog = true },
-                                modifier = Modifier.testTag("review_manage_excluded_button")
-                            ) {
-                                Text(
-                                    text = when (activeLanguage) {
-                                        AppLanguage.RU -> "Управлять"
-                                        AppLanguage.EN -> "Manage"
-                                        AppLanguage.ES -> "Gestionar"
-                                    },
-                                    style = MaterialTheme.typography.labelLarge
-                                )
-                            }
-                        }
                     }
                 }
             }
@@ -1485,13 +1434,12 @@ private fun PagerDots(state: PagerState, count: Int, modifier: Modifier = Modifi
     }
 }
 
-/** Модули, убранные из повторений: можно вернуть по одному или все сразу. */
+/** Подтверждение «Убрать из повторений»: расписание и прогресс заучивания модуля сбрасываются. */
 @Composable
-private fun ExcludedReviewDialog(
-    modules: List<StudyModule>,
+private fun RemoveFromReviewDialog(
+    moduleTitle: String,
     language: AppLanguage,
-    onRestore: (String) -> Unit,
-    onRestoreAll: () -> Unit,
+    onConfirm: () -> Unit,
     onDismiss: () -> Unit
 ) {
     AlertDialog(
@@ -1499,67 +1447,32 @@ private fun ExcludedReviewDialog(
         title = {
             Text(
                 when (language) {
-                    AppLanguage.RU -> "Убрано из повторений"
-                    AppLanguage.EN -> "Removed from reviews"
-                    AppLanguage.ES -> "Quitados de los repasos"
+                    AppLanguage.RU -> "Убрать из повторений?"
+                    AppLanguage.EN -> "Remove from reviews?"
+                    AppLanguage.ES -> "¿Quitar de los repasos?"
                 }
             )
         },
         text = {
-            Column(verticalArrangement = Arrangement.spacedBy(4.dp)) {
-                Text(
-                    text = when (language) {
-                        AppLanguage.RU -> "Эти модули не попадают в «Требуют повторения», «Повторить сейчас» и уведомления. Сами модули и их карточки остаются на месте."
-                        AppLanguage.EN -> "These modules are left out of “Needs review”, “Review now” and notifications. The modules and their cards stay as they are."
-                        AppLanguage.ES -> "Estos módulos no aparecen en «Requieren repaso», «Repasar ahora» ni en los avisos. Los módulos y sus tarjetas se conservan."
-                    },
-                    style = MaterialTheme.typography.bodySmall,
-                    color = MaterialTheme.colorScheme.onSurfaceVariant
-                )
-                Column(
-                    modifier = Modifier
-                        .heightIn(max = 280.dp)
-                        .verticalScroll(rememberScrollState())
-                ) {
-                    modules.forEach { mod ->
-                        Row(
-                            modifier = Modifier.fillMaxWidth(),
-                            verticalAlignment = Alignment.CenterVertically
-                        ) {
-                            Text(
-                                text = mod.title,
-                                style = MaterialTheme.typography.bodyMedium,
-                                maxLines = 2,
-                                overflow = TextOverflow.Ellipsis,
-                                modifier = Modifier.weight(1f)
-                            )
-                            TextButton(
-                                onClick = { onRestore(mod.id) },
-                                modifier = Modifier.testTag("review_restore_${mod.id}")
-                            ) {
-                                Text(
-                                    when (language) {
-                                        AppLanguage.RU -> "Вернуть"
-                                        AppLanguage.EN -> "Restore"
-                                        AppLanguage.ES -> "Devolver"
-                                    }
-                                )
-                            }
-                        }
-                    }
-                }
-            }
+            Text(
+                text = when (language) {
+                    AppLanguage.RU -> "У модуля «$moduleTitle» будут сняты все назначенные повторения и сброшен прогресс заучивания — как будто вы его ещё не заучивали. Карточки останутся на месте. Повторения назначатся снова, когда вы откроете «Заучивание» и начнёте учить."
+                    AppLanguage.EN -> "All scheduled reviews for “$moduleTitle” will be cleared and its study progress reset, as if you had never studied it. The cards stay as they are. Reviews are scheduled again when you open Learn and start studying."
+                    AppLanguage.ES -> "Se quitarán todos los repasos programados de «$moduleTitle» y se reiniciará su progreso, como si nunca lo hubieras estudiado. Las tarjetas se conservan. Los repasos se programan de nuevo cuando abras Aprender y empieces a estudiar."
+                },
+                style = MaterialTheme.typography.bodyMedium
+            )
         },
         confirmButton = {
             TextButton(
-                onClick = onRestoreAll,
-                modifier = Modifier.testTag("review_restore_all_button")
+                onClick = onConfirm,
+                modifier = Modifier.testTag("review_remove_confirm_button")
             ) {
                 Text(
                     when (language) {
-                        AppLanguage.RU -> "Вернуть все"
-                        AppLanguage.EN -> "Restore all"
-                        AppLanguage.ES -> "Devolver todos"
+                        AppLanguage.RU -> "Убрать"
+                        AppLanguage.EN -> "Remove"
+                        AppLanguage.ES -> "Quitar"
                     }
                 )
             }
@@ -1568,9 +1481,9 @@ private fun ExcludedReviewDialog(
             TextButton(onClick = onDismiss) {
                 Text(
                     when (language) {
-                        AppLanguage.RU -> "Закрыть"
-                        AppLanguage.EN -> "Close"
-                        AppLanguage.ES -> "Cerrar"
+                        AppLanguage.RU -> "Отмена"
+                        AppLanguage.EN -> "Cancel"
+                        AppLanguage.ES -> "Cancelar"
                     }
                 )
             }

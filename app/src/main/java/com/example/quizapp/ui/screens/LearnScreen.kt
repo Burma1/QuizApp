@@ -96,10 +96,12 @@ fun LearnScreen(
     onBack: () -> Unit,
     onUpdateMastery: (String, Boolean) -> Unit,
     /**
-     * Оценка карточки по SM-2 (Снова/Трудно/Хорошо/Легко). [baseline] — состояние карточки до ответа:
-     * от него считается уточнённая оценка. Если не задано, используется [onUpdateMastery].
+     * Оценка карточки (Снова/Трудно/Хорошо/Легко). [baseline] — состояние карточки до ответа:
+     * от него считается уточнённая оценка. [scheduleReview] — назначать ли интервальное повторение (SM-2):
+     * false в режиме «Хорошо подготовиться к экзамену» — там обновляется только прогресс изучения.
+     * Если обработчик не задан, используется [onUpdateMastery].
      */
-    onReviewCard: ((card: Flashcard, grade: AnkiGrade, baseline: Flashcard?) -> Unit)? = null,
+    onReviewCard: ((card: Flashcard, grade: AnkiGrade, baseline: Flashcard?, scheduleReview: Boolean) -> Unit)? = null,
     /** Сессия ежедневного интервального повторения: карточки из разных модулей, уже упорядочены по приоритету. */
     isDailyReview: Boolean = false,
     /** Откуда брать неверные варианты ответа (по умолчанию — карточки [module]). */
@@ -166,9 +168,12 @@ fun LearnScreen(
     var ratingPending by remember { mutableStateOf(false) }
 
     val applyGrade: (Flashcard, AnkiGrade, Flashcard?) -> Unit = { card, grade, baseline ->
+        // Повторения назначает только «Запомнить весь материал» (и ежедневное повторение).
+        // «Хорошо подготовиться к экзамену» расписание не трогает — карточки не уходят в «Требуют повторения».
+        val scheduleReview = isDailyReview || selectedGoal == LearnStudyGoal.MEMORIZE_ALL
         if (onReviewCard != null) {
-            onReviewCard(card, grade, baseline)
-        } else {
+            onReviewCard(card, grade, baseline, scheduleReview)
+        } else if (scheduleReview) {
             onUpdateMastery(card.id, grade != AnkiGrade.AGAIN)
         }
     }

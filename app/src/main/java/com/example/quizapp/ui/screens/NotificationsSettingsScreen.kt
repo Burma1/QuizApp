@@ -273,12 +273,9 @@ internal fun NotificationsSettingsSubScreen(
             Text(
                 text = tr(
                     lang,
-                    "Модуль, убранный из повторений на главном экране, в уведомления не попадает, пока вы его не вернёте. " +
-                        "Пока вы в приложении, уведомления не показываются.",
-                    "A module removed from reviews on the home screen is left out of notifications until you restore it. " +
-                        "Nothing is shown while you are in the app.",
-                    "Un módulo quitado de los repasos en la pantalla principal no genera avisos hasta que lo devuelvas. " +
-                        "No se muestran avisos mientras estás en la app."
+                    "Пока вы в приложении, уведомления не показываются.",
+                    "Nothing is shown while you are in the app.",
+                    "No se muestran avisos mientras estás en la app."
                 ),
                 style = MaterialTheme.typography.bodySmall,
                 color = MaterialTheme.colorScheme.onSurfaceVariant,

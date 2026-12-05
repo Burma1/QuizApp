@@ -73,6 +73,9 @@ class QuizRepository(private val context: Context) {
         private const val REVIEW_CLOCK_MIN_WAIT_MS = 1_000L
         private const val REVIEW_CLOCK_MAX_WAIT_MS = 30_000L
 
+        /** Ключ прежнего списка «убранных из повторений» модулей (раздел удалён; список переносится при запуске). */
+        private const val LEGACY_REVIEW_EXCLUDED_KEY = "review_excluded_ids_json"
+
         @Volatile
         private var sharedInstance: QuizRepository? = null
 
@@ -159,28 +162,20 @@ class QuizRepository(private val context: Context) {
      */
     val reviewSnapshot: StateFlow<ReviewSnapshot> = _reviewSnapshot.asStateFlow()
 
-    /**
-     * Модули, которые пользователь убрал из «Требуют повторения» («Не показывать сейчас» на главной).
-     * Для очереди повторений они считаются «не выбранными для заучивания»: их карточки не попадают
-     * ни в блок на главной, ни в «Повторить сейчас», ни в уведомления — пока пользователь сам не вернёт модуль.
-     * Хранится на устройстве, срока действия нет.
-     */
-    private val _reviewExcluded = MutableStateFlow(loadReviewExcluded())
-    val reviewExcludedModuleIds: StateFlow<Set<String>> = _reviewExcluded.asStateFlow()
-
     init {
         loadSettings()
         initDefaultModules()
+        migrateLegacyReviewExclusions()
         initInitialChat()
         cleanupOrphanImagesAsync()
-        _reviewSnapshot.value = ReviewQueue.build(_modules.value, _reviewClockMs.value, _reviewExcluded.value)
+        _reviewSnapshot.value = ReviewQueue.build(_modules.value, _reviewClockMs.value)
         startReviewQueue()
     }
 
     /** Пересобирает очередь при каждом изменении модулей или «часов» и сама двигает «часы» к ближайшему сроку. */
     private fun startReviewQueue() {
-        combine(_modules, _reviewClockMs, _reviewExcluded) { mods, now, excluded ->
-            ReviewQueue.build(mods, now, excluded)
+        combine(_modules, _reviewClockMs) { mods, now ->
+            ReviewQueue.build(mods, now)
         }
             .onEach { _reviewSnapshot.value = it }
             .launchIn(agentScope)
@@ -209,51 +204,71 @@ class QuizRepository(private val context: Context) {
 
     /** Синхронный расчёт очереди «прямо сейчас» (для старта сессии и тестов; не зависит от фонового сбора). */
     fun currentReviewSnapshot(nowMs: Long = System.currentTimeMillis()): ReviewSnapshot =
-        ReviewQueue.build(_modules.value, nowMs, _reviewExcluded.value)
+        ReviewQueue.build(_modules.value, nowMs)
 
     /**
      * Карточки для сессии повторения: из всех модулей (moduleId == null) или из одного.
      * У каждой карточки [Flashcard.moduleId] — id модуля, где она реально лежит.
-     * Список фиксируется в момент вызова. «Все модули» не включает убранные из повторений;
-     * конкретный модуль (кнопка на его экране) можно повторить всегда.
+     * Список фиксируется в момент вызова.
      */
     fun startReviewSession(moduleId: String? = null, nowMs: Long = System.currentTimeMillis()): List<Flashcard> =
-        if (moduleId == null) {
-            ReviewQueue.sessionCards(currentReviewSnapshot(nowMs))
-        } else {
-            ReviewQueue.sessionCards(ReviewQueue.build(_modules.value, nowMs), moduleId)
-        }
+        ReviewQueue.sessionCards(currentReviewSnapshot(nowMs), moduleId)
 
-    /** Убрать модуль из «Требуют повторения»: он остаётся в библиотеке, а его карточки — в самом модуле. */
-    fun excludeModuleFromReview(moduleId: String) {
-        persistReviewExcluded(_reviewExcluded.value + moduleId)
+    /**
+     * «Убрать из повторений»: снимает у всех карточек модуля назначенные повторения и обнуляет
+     * прогресс заучивания — для приложения это значит, что модуль ещё ни разу не заучивали.
+     * Сам модуль, его карточки (текст, картинки) и пометки «звёздочка» остаются на месте.
+     * Если пользователь снова откроет «Заучивание» и начнёт отвечать, повторения назначатся заново.
+     *
+     * @return false, если модуль не найден.
+     */
+    fun removeModuleFromReview(moduleId: String): Boolean {
+        val current = _modules.value.toMutableList()
+        val mIdx = current.indexOfFirst { it.id == moduleId }
+        if (mIdx < 0) return false
+        val mod = current[mIdx]
+        current[mIdx] = mod.copy(cards = mod.cards.map { resetCardStudyProgress(it) })
+        _modules.value = current
+        persistCardProgress(current)
+        persistCustomModules(current.filter { !it.id.startsWith("seed_") })
+        persistModifiedSeedModules(current.filter { it.id.startsWith("seed_") })
+
+        val totalMasteredAcrossAll = current.sumOf { m -> m.cards.count { it.status == CardMasteryStatus.MASTERED } }
+        val updatedStats = _userStats.value.copy(totalCardsLearned = totalMasteredAcrossAll)
+        _userStats.value = updatedStats
+        persistUserStats(updatedStats)
+        return true
     }
 
-    /** Вернуть модуль в «Требуют повторения». */
-    fun restoreModuleToReview(moduleId: String) {
-        persistReviewExcluded(_reviewExcluded.value - moduleId)
-    }
+    /** Карточка «как новая»: прогресс и расписание обнулены, остаётся только пометка «звёздочка». */
+    private fun resetCardStudyProgress(card: Flashcard): Flashcard = card.copy(
+        isMastered = false,
+        masteryScore = 0,
+        reviewCount = 0,
+        needsReview = false,
+        lastStudiedTimestamp = 0L,
+        easeFactor = SpacedRepetitionEngine.DEFAULT_EASE_FACTOR,
+        intervalDays = 0,
+        repetitions = 0,
+        lapses = 0,
+        nextReviewTimestamp = 0L
+    )
 
-    /** Вернуть в «Требуют повторения» все убранные модули. */
-    fun restoreAllExcludedReviewModules() {
-        persistReviewExcluded(emptySet())
-    }
-
-    private fun persistReviewExcluded(ids: Set<String>) {
-        _reviewExcluded.value = ids
-        val arr = JSONArray()
-        ids.forEach { arr.put(it) }
-        prefs.edit().putString("review_excluded_ids_json", arr.toString()).apply()
-    }
-
-    private fun loadReviewExcluded(): Set<String> {
-        val raw = prefs.getString("review_excluded_ids_json", null) ?: return emptySet()
-        return try {
+    /**
+     * Раньше «Убрать из повторений» лишь прятало модуль из очереди (список id хранился отдельно),
+     * а расписание карточек оставалось. Теперь такого раздела нет: для модулей из старого списка
+     * делаем то же, что и новая кнопка, и удаляем сам список.
+     */
+    private fun migrateLegacyReviewExclusions() {
+        val raw = prefs.getString(LEGACY_REVIEW_EXCLUDED_KEY, null) ?: return
+        val ids = try {
             val arr = JSONArray(raw)
-            (0 until arr.length()).map { arr.getString(it) }.toSet()
+            (0 until arr.length()).map { arr.getString(it) }
         } catch (_: Exception) {
-            emptySet()
+            emptyList()
         }
+        ids.forEach { removeModuleFromReview(it) }
+        prefs.edit().remove(LEGACY_REVIEW_EXCLUDED_KEY).apply()
     }
 
     /** Пути всех картинок, на которые сейчас ссылаются карточки. */
@@ -1518,6 +1533,10 @@ class QuizRepository(private val context: Context) {
      * ответа (Трудно/Хорошо/Легко) или исправить «ошибку» на «верно», и расписание не накопит
      * лишних шагов. Такая переоценка не увеличивает счётчик «изучено сегодня».
      *
+     * [scheduleReview] = false — режим «Хорошо подготовиться к экзамену»: обновляется только прогресс
+     * изучения, а расписание повторений (и флаг needsReview) карточки не меняется, поэтому она не
+     * попадает в «Требуют повторения».
+     *
      * Меняются только поля прогресса; текст, картинка и пр. остаются как есть.
      * @return true, если карточка найдена и обновлена.
      */
@@ -1526,7 +1545,8 @@ class QuizRepository(private val context: Context) {
         cardId: String,
         grade: AnkiGrade,
         baseline: Flashcard? = null,
-        nowMs: Long = System.currentTimeMillis()
+        nowMs: Long = System.currentTimeMillis(),
+        scheduleReview: Boolean = true
     ): Boolean {
         val current = _modules.value.toMutableList()
         val mIdx = current.indexOfFirst { it.id == moduleId }
@@ -1534,7 +1554,15 @@ class QuizRepository(private val context: Context) {
         val mod = current[mIdx]
         if (mod.cards.none { it.id == cardId }) return false
         val updatedCards = mod.cards.map { card ->
-            if (card.id == cardId) {
+            if (card.id == cardId && !scheduleReview) {
+                val reviewed = SpacedRepetitionEngine.applyExamPrepReview(baseline ?: card, grade, nowMs)
+                card.copy(
+                    masteryScore = reviewed.masteryScore,
+                    isMastered = reviewed.isMastered,
+                    reviewCount = reviewed.reviewCount,
+                    lastStudiedTimestamp = reviewed.lastStudiedTimestamp
+                )
+            } else if (card.id == cardId) {
                 val reviewed = SpacedRepetitionEngine.applyAnkiReview(baseline ?: card, grade, nowMs)
                 card.copy(
                     masteryScore = reviewed.masteryScore,

@@ -174,7 +174,6 @@ fun QuizAppNavHost(repository: QuizRepository) {
     val folderOrder by repository.folderOrder.collectAsState()
     val recentTtsLanguages by repository.recentTtsLanguages.collectAsState()
     val reviewSnapshot by repository.reviewSnapshot.collectAsState()
-    val excludedReviewModuleIds by repository.reviewExcludedModuleIds.collectAsState()
     val context = LocalContext.current
     val notificationStore = remember { ReviewNotificationStore.shared(context.applicationContext) }
     val notificationSettings by notificationStore.settings.collectAsState()
@@ -222,10 +221,7 @@ fun QuizAppNavHost(repository: QuizRepository) {
                     onOpenSettings = { currentScreen = Screen.Settings() },
                     onDeleteModule = { repository.deleteModule(it) },
                     reviewSnapshot = reviewSnapshot,
-                    excludedReviewModuleIds = excludedReviewModuleIds,
-                    onExcludeReviewModule = { repository.excludeModuleFromReview(it) },
-                    onRestoreReviewModule = { repository.restoreModuleToReview(it) },
-                    onRestoreAllReviewModules = { repository.restoreAllExcludedReviewModules() },
+                    onRemoveModuleFromReview = { repository.removeModuleFromReview(it) },
                     onStartReview = { moduleId ->
                         val cards = repository.startReviewSession(moduleId)
                         if (cards.isNotEmpty()) {
@@ -349,8 +345,8 @@ fun QuizAppNavHost(repository: QuizRepository) {
                         onUpdateMastery = { cardId, isKnown ->
                             repository.updateCardMastery(mod.id, cardId, isKnown)
                         },
-                        onReviewCard = { card, grade, baseline ->
-                            repository.updateCardReview(mod.id, card.id, grade, baseline)
+                        onReviewCard = { card, grade, baseline, scheduleReview ->
+                            repository.updateCardReview(mod.id, card.id, grade, baseline, scheduleReview = scheduleReview)
                         },
                         activeLanguage = activeLanguage
                     )
@@ -394,8 +390,8 @@ fun QuizAppNavHost(repository: QuizRepository) {
                         val matches = screen.cards.filter { it.id == cardId }
                         if (matches.size == 1) repository.updateCardMastery(matches.first().moduleId, cardId, isKnown)
                     },
-                    onReviewCard = { card, grade, baseline ->
-                        repository.updateCardReview(card.moduleId, card.id, grade, baseline)
+                    onReviewCard = { card, grade, baseline, scheduleReview ->
+                        repository.updateCardReview(card.moduleId, card.id, grade, baseline, scheduleReview = scheduleReview)
                     },
                     isDailyReview = true,
                     distractorPool = distractorPool,
