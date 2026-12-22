@@ -104,6 +104,43 @@ class QuizRepository(private val context: Context) {
     private val _themeMode = MutableStateFlow(AppThemeMode.SYSTEM)
     val themeMode: StateFlow<AppThemeMode> = _themeMode.asStateFlow()
 
+    private val _classicFlashcards = MutableStateFlow(prefs.getBoolean("flashcards_classic", false))
+    val classicFlashcards: StateFlow<Boolean> = _classicFlashcards.asStateFlow()
+
+    fun setClassicFlashcards(enabled: Boolean) {
+        _classicFlashcards.value = enabled
+        prefs.edit().putBoolean("flashcards_classic", enabled).apply()
+    }
+
+    fun restoreCardProgress(moduleId: String, snapshot: Flashcard) {
+        val current = _modules.value.map { mod ->
+            if (mod.id != moduleId) mod else mod.copy(cards = mod.cards.map { card ->
+                if (card.id != snapshot.id) card else card.copy(
+                    masteryScore = snapshot.masteryScore,
+                    isMastered = snapshot.isMastered,
+                    needsReview = snapshot.needsReview,
+                    reviewCount = snapshot.reviewCount,
+                    lastStudiedTimestamp = snapshot.lastStudiedTimestamp,
+                    easeFactor = snapshot.easeFactor,
+                    intervalDays = snapshot.intervalDays,
+                    repetitions = snapshot.repetitions,
+                    lapses = snapshot.lapses,
+                    nextReviewTimestamp = snapshot.nextReviewTimestamp
+                )
+            })
+        }
+        _modules.value = current
+        persistCardProgress(current)
+        persistCustomModules(current.filter { !it.id.startsWith("seed_") })
+        persistModifiedSeedModules(current.filter { it.id.startsWith("seed_") })
+        val stats = _userStats.value.copy(
+            todayStudied = (_userStats.value.todayStudied - 1).coerceAtLeast(0),
+            totalCardsLearned = current.sumOf { m -> m.cards.count { it.status == CardMasteryStatus.MASTERED } }
+        )
+        _userStats.value = stats
+        persistUserStats(stats)
+    }
+
     private val _colorTheme = MutableStateFlow(AppColorTheme.SYSTEM)
     val colorTheme: StateFlow<AppColorTheme> = _colorTheme.asStateFlow()
 
@@ -1579,6 +1616,39 @@ class QuizRepository(private val context: Context) {
         val updatedStats = currentStats.copy(
             todayStudied = if (baseline == null) currentStats.todayStudied + 1 else currentStats.todayStudied,
             totalCardsLearned = totalMasteredAcrossAll
+        )
+        _userStats.value = updatedStats
+        persistUserStats(updatedStats)
+        return true
+    }
+
+    fun resetModuleProgress(moduleId: String): Boolean {
+        val current = _modules.value.toMutableList()
+        val mIdx = current.indexOfFirst { it.id == moduleId }
+        if (mIdx < 0) return false
+        val mod = current[mIdx]
+        current[mIdx] = mod.copy(
+            cards = mod.cards.map { card ->
+                card.copy(
+                    masteryScore = 0,
+                    isMastered = false,
+                    reviewCount = 0,
+                    needsReview = false,
+                    lastStudiedTimestamp = 0L,
+                    easeFactor = 2.5f,
+                    intervalDays = 0,
+                    repetitions = 0,
+                    lapses = 0,
+                    nextReviewTimestamp = 0L
+                )
+            }
+        )
+        _modules.value = current
+        persistCardProgress(current)
+        persistCustomModules(current.filter { !it.id.startsWith("seed_") })
+        persistModifiedSeedModules(current.filter { it.id.startsWith("seed_") })
+        val updatedStats = _userStats.value.copy(
+            totalCardsLearned = current.sumOf { m -> m.cards.count { it.status == CardMasteryStatus.MASTERED } }
         )
         _userStats.value = updatedStats
         persistUserStats(updatedStats)

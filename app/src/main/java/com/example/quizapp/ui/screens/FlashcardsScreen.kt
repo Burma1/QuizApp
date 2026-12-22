@@ -58,6 +58,7 @@ import androidx.compose.runtime.mutableStateListOf
 import androidx.compose.runtime.mutableStateMapOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.rememberUpdatedState
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
@@ -77,6 +78,8 @@ import com.example.quizapp.ui.components.HeaderCounters
 import com.example.ui.theme.StatusLearningDark
 import com.example.ui.theme.StatusMasteredDark
 import kotlinx.coroutines.delay
+import org.json.JSONArray
+import org.json.JSONObject
 import java.util.Locale
 
 @OptIn(ExperimentalMaterial3Api::class)
@@ -87,42 +90,123 @@ fun FlashcardsScreen(
     onBack: () -> Unit,
     onUpdateMastery: (String, Boolean) -> Unit,
     onToggleStar: (String) -> Unit = {},
+    classicMode: Boolean = false,
+    onRestoreCard: (Flashcard) -> Unit = {},
+    recentTtsLanguages: List<String> = emptyList(),
+    onAddRecentTtsLanguage: (String) -> Unit = {},
+    onClearRecentTtsLanguages: () -> Unit = {}
+) {
+    val session = rememberStudySession(
+        if (classicMode) "FlashcardsClassic" else "Flashcards",
+        module,
+        customCards
+    )
+    if (session.ask) {
+        session.ResumeDialog(onBack)
+        return
+    }
+    androidx.compose.runtime.key(session.generation) {
+        FlashcardsRound(
+            session, module, customCards, onBack, onUpdateMastery, onToggleStar, classicMode,
+            onRestoreCard, recentTtsLanguages, onAddRecentTtsLanguage, onClearRecentTtsLanguages
+        )
+    }
+}
+
+@OptIn(ExperimentalMaterial3Api::class)
+@Composable
+private fun FlashcardsRound(
+    session: StudySession,
+    module: StudyModule,
+    customCards: List<Flashcard>? = null,
+    onBack: () -> Unit,
+    onUpdateMastery: (String, Boolean) -> Unit,
+    onToggleStar: (String) -> Unit = {},
+    classicMode: Boolean = false,
+    onRestoreCard: (Flashcard) -> Unit = {},
     recentTtsLanguages: List<String> = emptyList(),
     onAddRecentTtsLanguage: (String) -> Unit = {},
     onClearRecentTtsLanguages: () -> Unit = {}
 ) {
     val s = LocalStrings.current
+    val latestModule by rememberUpdatedState(module)
     val context = LocalContext.current
 
-    var allOrderedCards by remember(module.id, customCards) {
-        val base = if (!customCards.isNullOrEmpty()) customCards else module.cards
-        mutableStateOf(SpacedRepetitionEngine.orderCardsForGoal(base, LearnStudyGoal.MEMORIZE_ALL))
+    val saved = session.saved
+    val pool = remember { module.cards.associateBy { it.id } }
+    val sourceCards = if (!customCards.isNullOrEmpty()) customCards else module.cards
+    var roundCards by remember { mutableStateOf(session.cards("round", pool).ifEmpty { sourceCards }) }
+    var isShuffled by remember { mutableStateOf(saved?.optBoolean("shuffled") == true) }
+    var allOrderedCards by remember {
+        mutableStateOf(
+            session.cards("order", pool).ifEmpty {
+                if (classicMode) sourceCards
+                else SpacedRepetitionEngine.orderCardsForGoal(sourceCards, LearnStudyGoal.MEMORIZE_ALL)
+            }
+        )
+    }
+    val blockSize = if (classicMode) allOrderedCards.size.coerceAtLeast(1) else SpacedRepetitionEngine.BLOCK_SIZE
+
+    val missedQueue = remember { mutableStateListOf<Flashcard>().apply { addAll(session.cards("missed", pool)) } }
+
+    val initialBlockPair = remember {
+        SpacedRepetitionEngine.buildNextBlockOf8(allOrderedCards, 0, emptyList(), allOrderedCards.size.takeIf { classicMode && it > 0 } ?: SpacedRepetitionEngine.BLOCK_SIZE)
     }
 
-    val missedQueue = remember { mutableStateListOf<Flashcard>() }
+    var currentBlockCards by remember { mutableStateOf(session.cards("block", pool).ifEmpty { initialBlockPair.first }) }
+    var nextUnseenCursor by remember { mutableIntStateOf(saved?.optInt("cursor") ?: initialBlockPair.second) }
+    var currentBlockNumber by remember { mutableIntStateOf(saved?.optInt("number", 1) ?: 1) }
 
-    val initialBlockPair = remember(allOrderedCards) {
-        SpacedRepetitionEngine.buildNextBlockOf8(allOrderedCards, 0, emptyList())
-    }
-
-    var currentBlockCards by remember(allOrderedCards) { mutableStateOf(initialBlockPair.first) }
-    var nextUnseenCursor by remember(allOrderedCards) { mutableIntStateOf(initialBlockPair.second) }
-    var currentBlockNumber by remember(allOrderedCards) { mutableIntStateOf(1) }
-
-    var currentIndex by remember { mutableIntStateOf(0) }
+    var currentIndex by remember { mutableIntStateOf(saved?.optInt("currentIndex") ?: 0) }
     val stepFlipMap = remember { mutableStateMapOf<String, Boolean>() }
     var lastTransitionDir by remember { mutableIntStateOf(1) }
     val activeCardId = currentBlockCards.getOrNull(currentIndex)?.id
     val currentStepKey = "${currentBlockNumber}_${currentIndex}_${activeCardId.orEmpty()}"
     val isFlipped = stepFlipMap[currentStepKey] ?: false
     var hasBeenOpened by remember(currentStepKey) { mutableStateOf(false) }
-    var stillLearningCount by remember { mutableIntStateOf(0) }
-    var knowCount by remember { mutableIntStateOf(0) }
+    var stillLearningCount by remember { mutableIntStateOf(saved?.optInt("stillLearningCount") ?: 0) }
+    var knowCount by remember { mutableIntStateOf(saved?.optInt("knowCount") ?: 0) }
     var isAutoPlaying by remember { mutableStateOf(false) }
     var showCompletionDialog by remember { mutableStateOf(false) }
 
-    val missedCardsInSession = remember { mutableStateListOf<Flashcard>() }
-    val historyStack = remember { mutableStateListOf<Pair<Flashcard, Boolean>>() }
+    val missedCardsInSession = remember { mutableStateListOf<Flashcard>().apply { addAll(session.cards("wrong", pool)) } }
+    val historyStack = remember {
+        mutableStateListOf<Pair<Flashcard, Boolean>>().apply {
+            val items = saved?.optJSONArray("history")
+            if (items != null) {
+                for (i in 0 until items.length()) {
+                    val entry = items.optJSONObject(i) ?: continue
+                    val card = pool[entry.optString("id")] ?: continue
+                    add(card.withProgress(entry) to entry.optBoolean("known"))
+                }
+            }
+        }
+    }
+
+    session.Persist {
+        if (showCompletionDialog || currentBlockCards.isEmpty() ||
+            (currentBlockNumber == 1 && currentIndex == 0 && knowCount + stillLearningCount == 0)
+        ) {
+            null
+        } else {
+            val history = JSONArray()
+            historyStack.forEach { (card, known) -> history.put(card.progressJson().put("known", known)) }
+            JSONObject()
+                .putCards("round", roundCards)
+                .putCards("order", allOrderedCards)
+                .putCards("block", currentBlockCards)
+                .putCards("missed", missedQueue)
+                .putCards("wrong", missedCardsInSession)
+                .put("history", history)
+                .put("shuffled", isShuffled)
+                .put("cursor", nextUnseenCursor)
+                .put("number", currentBlockNumber)
+                .put("currentIndex", currentIndex)
+                .put("knowCount", knowCount)
+                .put("stillLearningCount", stillLearningCount)
+                .put("position", "Блок $currentBlockNumber • Карточка ${currentIndex + 1} из ${currentBlockCards.size}")
+        }
+    }
 
     var ttsEngine by remember { mutableStateOf<TextToSpeech?>(null) }
     var ttsPickerTargetText by remember { mutableStateOf<String?>(null) }
@@ -146,7 +230,7 @@ fun FlashcardsScreen(
     }
 
     val advanceToNextBlockOrFinish: () -> Unit = {
-        if (nextUnseenCursor < allOrderedCards.size || missedQueue.isNotEmpty()) {
+        if (!classicMode && (nextUnseenCursor < allOrderedCards.size || missedQueue.isNotEmpty())) {
             val (nextBlock, newCursor) = SpacedRepetitionEngine.buildNextBlockOf8(
                 allOrderedCards = allOrderedCards,
                 startIndex = nextUnseenCursor,
@@ -198,7 +282,7 @@ fun FlashcardsScreen(
     val handleCardDecision: (Boolean) -> Unit = { known ->
         if (currentBlockCards.isNotEmpty()) {
             val currentCard = currentBlockCards[currentIndex]
-            historyStack.add(currentCard to known)
+            historyStack.add((latestModule.cards.find { it.id == currentCard.id } ?: currentCard) to known)
             if (known) {
                 knowCount++
                 missedCardsInSession.removeAll { it.id == currentCard.id }
@@ -208,7 +292,7 @@ fun FlashcardsScreen(
                 if (missedCardsInSession.none { it.id == currentCard.id }) {
                     missedCardsInSession.add(currentCard)
                 }
-                if (missedQueue.none { it.id == currentCard.id }) {
+                if (!classicMode && missedQueue.none { it.id == currentCard.id }) {
                     missedQueue.add(currentCard)
                 }
             }
@@ -239,7 +323,7 @@ fun FlashcardsScreen(
                             overflow = TextOverflow.Ellipsis,
                             color = MaterialTheme.colorScheme.onBackground
                         )
-                        Text(
+                        if (!classicMode) Text(
                             text = "Блок $currentBlockNumber • по ${SpacedRepetitionEngine.BLOCK_SIZE} карточек (Anki SM-2)",
                             style = MaterialTheme.typography.labelSmall,
                             color = MaterialTheme.colorScheme.primary
@@ -261,9 +345,17 @@ fun FlashcardsScreen(
                 actions = {
                     IconButton(
                         onClick = {
-                            allOrderedCards = allOrderedCards.shuffled()
+                            if (classicMode) {
+                                isShuffled = !isShuffled
+                                allOrderedCards = if (isShuffled) roundCards.shuffled() else roundCards
+                                knowCount = 0
+                                stillLearningCount = 0
+                                missedCardsInSession.clear()
+                            } else {
+                                allOrderedCards = allOrderedCards.shuffled()
+                            }
                             missedQueue.clear()
-                            val (firstBlock, cursor) = SpacedRepetitionEngine.buildNextBlockOf8(allOrderedCards, 0, emptyList())
+                            val (firstBlock, cursor) = SpacedRepetitionEngine.buildNextBlockOf8(allOrderedCards, 0, emptyList(), allOrderedCards.size.takeIf { classicMode && it > 0 } ?: SpacedRepetitionEngine.BLOCK_SIZE)
                             currentBlockCards = firstBlock
                             nextUnseenCursor = cursor
                             currentBlockNumber = 1
@@ -278,7 +370,7 @@ fun FlashcardsScreen(
                         Icon(
                             imageVector = Icons.Default.Shuffle,
                             contentDescription = s.shuffleCards,
-                            tint = MaterialTheme.colorScheme.primary
+                            tint = if (classicMode && isShuffled) StatusMasteredDark else MaterialTheme.colorScheme.primary
                         )
                     }
                     IconButton(
@@ -304,7 +396,14 @@ fun FlashcardsScreen(
                 .padding(innerPadding),
             horizontalAlignment = Alignment.CenterHorizontally
         ) {
-            SegmentedBlockProgressBar(
+            if (classicMode) {
+                LinearProgressIndicator(
+                    progress = { (currentIndex + 1f) / currentBlockCards.size.coerceAtLeast(1) },
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .padding(horizontal = 20.dp, vertical = 10.dp)
+                )
+            } else SegmentedBlockProgressBar(
                 currentStepInBlock = currentIndex,
                 totalStepsInBlock = currentBlockCards.size.coerceAtLeast(1),
                 blockNumber = currentBlockNumber,
@@ -402,6 +501,8 @@ fun FlashcardsScreen(
                         if (historyStack.isNotEmpty() && currentIndex > 0) {
                             val (prevCard, lastKnown) = historyStack.removeAt(historyStack.lastIndex)
                             lastTransitionDir = -1
+                            onRestoreCard(prevCard)
+                            if (!lastKnown) missedCardsInSession.removeAll { it.id == prevCard.id }
                             currentIndex--
                             val restoredKey = "${currentBlockNumber}_${currentIndex}_${prevCard.id}"
                             stepFlipMap[restoredKey] = false
@@ -453,7 +554,7 @@ fun FlashcardsScreen(
 
     if (showCompletionDialog) {
         AlertDialog(
-            onDismissRequest = { showCompletionDialog = false },
+            onDismissRequest = {},
             containerColor = MaterialTheme.colorScheme.surfaceContainerHigh,
             title = {
                 Text(
@@ -483,7 +584,11 @@ fun FlashcardsScreen(
                         trackColor = MaterialTheme.colorScheme.surfaceContainerHighest
                     )
                     Text(
-                        text = "Пройдено блоков по 8 карточек: $currentBlockNumber • ${s.scoreLabel}: $percentage%",
+                        text = if (classicMode) {
+                            "${s.unansweredLabel}: ${(allOrderedCards.size - knowCount - stillLearningCount).coerceAtLeast(0)} • ${s.scoreLabel}: $percentage%"
+                        } else {
+                            "Пройдено блоков по $blockSize карточек: $currentBlockNumber • ${s.scoreLabel}: $percentage%"
+                        },
                         style = MaterialTheme.typography.bodyMedium,
                         color = MaterialTheme.colorScheme.onSurfaceVariant
                     )
@@ -493,11 +598,12 @@ fun FlashcardsScreen(
                 if (missedCardsInSession.isNotEmpty()) {
                     Button(
                         onClick = {
-                            allOrderedCards = missedCardsInSession.toList()
+                            roundCards = missedCardsInSession.toList()
+                            allOrderedCards = if (classicMode && isShuffled) roundCards.shuffled() else roundCards
                             missedCardsInSession.clear()
                             missedQueue.clear()
                             historyStack.clear()
-                            val (firstBlock, cursor) = SpacedRepetitionEngine.buildNextBlockOf8(allOrderedCards, 0, emptyList())
+                            val (firstBlock, cursor) = SpacedRepetitionEngine.buildNextBlockOf8(allOrderedCards, 0, emptyList(), allOrderedCards.size.takeIf { classicMode && it > 0 } ?: SpacedRepetitionEngine.BLOCK_SIZE)
                             currentBlockCards = firstBlock
                             nextUnseenCursor = cursor
                             currentBlockNumber = 1
@@ -521,10 +627,15 @@ fun FlashcardsScreen(
                 } else {
                     Button(
                         onClick = {
-                            allOrderedCards = SpacedRepetitionEngine.orderCardsForGoal(module.cards, LearnStudyGoal.MEMORIZE_ALL)
+                            roundCards = sourceCards
+                            allOrderedCards = when {
+                                !classicMode -> SpacedRepetitionEngine.orderCardsForGoal(module.cards, LearnStudyGoal.MEMORIZE_ALL)
+                                isShuffled -> sourceCards.shuffled()
+                                else -> sourceCards
+                            }
                             missedQueue.clear()
                             historyStack.clear()
-                            val (firstBlock, cursor) = SpacedRepetitionEngine.buildNextBlockOf8(allOrderedCards, 0, emptyList())
+                            val (firstBlock, cursor) = SpacedRepetitionEngine.buildNextBlockOf8(allOrderedCards, 0, emptyList(), allOrderedCards.size.takeIf { classicMode && it > 0 } ?: SpacedRepetitionEngine.BLOCK_SIZE)
                             currentBlockCards = firstBlock
                             nextUnseenCursor = cursor
                             currentBlockNumber = 1

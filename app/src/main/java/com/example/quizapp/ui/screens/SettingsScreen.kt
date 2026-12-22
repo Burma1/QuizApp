@@ -39,6 +39,7 @@ import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.filled.ArrowBack
 import androidx.compose.material.icons.automirrored.filled.KeyboardArrowRight
+import androidx.compose.material.icons.filled.Style
 import androidx.compose.material.icons.filled.Add
 import androidx.compose.material.icons.filled.Backup
 import androidx.compose.material.icons.filled.Check
@@ -155,6 +156,8 @@ fun SettingsScreen(
     onThemeChange: (AppThemeMode) -> Unit,
     colorTheme: AppColorTheme = AppColorTheme.SYSTEM,
     onColorThemeChange: (AppColorTheme) -> Unit = {},
+    classicFlashcards: Boolean = false,
+    onClassicFlashcardsChange: (Boolean) -> Unit = {},
     aiProfiles: List<AiProfile>,
     activeProfile: AiProfile,
     onSelectProfile: (String) -> Unit,
@@ -211,6 +214,8 @@ fun SettingsScreen(
         when (page) {
             SettingsSubPage.ROOT -> {
                 SettingsRootScreen(
+                    classicFlashcards = classicFlashcards,
+                    onClassicFlashcardsChange = onClassicFlashcardsChange,
                     activeLanguage = activeLanguage,
                     activeProfile = activeProfile,
                     databaseSummary = databaseSummary,
@@ -322,6 +327,8 @@ fun SettingsScreen(
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
 private fun SettingsRootScreen(
+    classicFlashcards: Boolean,
+    onClassicFlashcardsChange: (Boolean) -> Unit,
     activeLanguage: AppLanguage,
     activeProfile: AiProfile,
     databaseSummary: DatabaseRestoreResult,
@@ -474,6 +481,22 @@ private fun SettingsRootScreen(
                             onClick = onOpenNotifications,
                             showChevron = true,
                             testTag = "settings_notifications_row"
+                        )
+
+                        HorizontalDivider(
+                            modifier = Modifier.padding(start = 60.dp, end = 16.dp),
+                            color = MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.5f)
+                        )
+
+                        SettingsListRow(
+                            icon = Icons.Default.Style,
+                            iconTint = MaterialTheme.colorScheme.primary,
+                            title = com.example.quizapp.data.locale.LocalStrings.current.classicCardsTitle,
+                            subtitle = com.example.quizapp.data.locale.LocalStrings.current.classicCardsSubtitle,
+                            onClick = { onClassicFlashcardsChange(!classicFlashcards) },
+                            showChevron = false,
+                            testTag = "settings_classic_cards_row",
+                            checked = classicFlashcards
                         )
                     }
                 }
@@ -1063,7 +1086,8 @@ private fun SettingsListRow(
     subtitle: String,
     onClick: (() -> Unit)?,
     showChevron: Boolean,
-    testTag: String
+    testTag: String,
+    checked: Boolean? = null
 ) {
     Row(
         modifier = Modifier
@@ -1095,6 +1119,9 @@ private fun SettingsListRow(
                 maxLines = 2,
                 overflow = TextOverflow.Ellipsis
             )
+        }
+        if (checked != null) {
+            androidx.compose.material3.Switch(checked = checked, onCheckedChange = null)
         }
         if (showChevron) {
             Spacer(modifier = Modifier.width(8.dp))

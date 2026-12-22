@@ -166,6 +166,7 @@ fun QuizAppNavHost(repository: QuizRepository) {
     val activeLanguage by repository.activeLanguage.collectAsState()
     val themeMode by repository.themeMode.collectAsState()
     val colorTheme by repository.colorTheme.collectAsState()
+    val classicFlashcards by repository.classicFlashcards.collectAsState()
     val aiProfiles by repository.aiProfiles.collectAsState()
     val activeProfile by repository.activeProfile.collectAsState()
     val chatMessages by repository.chatMessages.collectAsState()
@@ -265,6 +266,7 @@ fun QuizAppNavHost(repository: QuizRepository) {
                     ModuleDetailScreen(
                         module = mod,
                         reviewStats = reviewSnapshot.statsFor(mod.id),
+                        onResetProgress = { repository.resetModuleProgress(mod.id) },
                         onStartReview = {
                             val cards = repository.startReviewSession(mod.id)
                             if (cards.isNotEmpty()) {
@@ -322,8 +324,15 @@ fun QuizAppNavHost(repository: QuizRepository) {
                         customCards = screen.customCards,
                         onBack = { currentScreen = Screen.ModuleDetail(mod.id) },
                         onUpdateMastery = { cardId, isKnown ->
-                            repository.updateCardMastery(mod.id, cardId, isKnown)
+                            repository.updateCardReview(
+                                mod.id,
+                                cardId,
+                                if (isKnown) com.example.quizapp.data.model.AnkiGrade.GOOD else com.example.quizapp.data.model.AnkiGrade.AGAIN,
+                                scheduleReview = !classicFlashcards
+                            )
                         },
+                        classicMode = classicFlashcards,
+                        onRestoreCard = { repository.restoreCardProgress(mod.id, it) },
                         onToggleStar = { cardId ->
                             repository.toggleCardStarred(mod.id, cardId)
                         },
@@ -464,6 +473,8 @@ fun QuizAppNavHost(repository: QuizRepository) {
                     onLanguageChange = { repository.setLanguage(it) },
                     themeMode = themeMode,
                     onThemeChange = { repository.setThemeMode(it) },
+                    classicFlashcards = classicFlashcards,
+                    onClassicFlashcardsChange = { repository.setClassicFlashcards(it) },
                     colorTheme = colorTheme,
                     onColorThemeChange = { repository.setColorTheme(it) },
                     aiProfiles = aiProfiles,

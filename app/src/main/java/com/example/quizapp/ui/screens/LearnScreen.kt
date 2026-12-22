@@ -87,10 +87,38 @@ import com.example.quizapp.ui.components.CardImage
 import com.example.quizapp.ui.components.DiagramIllustration
 import com.example.ui.theme.StatusLearningDark
 import com.example.ui.theme.StatusMasteredDark
+import org.json.JSONArray
+import org.json.JSONObject
 
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
 fun LearnScreen(
+    module: StudyModule,
+    customCards: List<Flashcard>? = null,
+    onBack: () -> Unit,
+    onUpdateMastery: (String, Boolean) -> Unit,
+    onReviewCard: ((card: Flashcard, grade: AnkiGrade, baseline: Flashcard?, scheduleReview: Boolean) -> Unit)? = null,
+    isDailyReview: Boolean = false,
+    distractorPool: List<Flashcard>? = null,
+    activeLanguage: AppLanguage = AppLanguage.RU
+) {
+    val session = rememberStudySession("Learn", module, customCards, !isDailyReview)
+    if (session.ask) {
+        session.ResumeDialog(onBack)
+        return
+    }
+    androidx.compose.runtime.key(session.generation) {
+        LearnRound(
+            session, module, customCards, onBack, onUpdateMastery,
+            onReviewCard, isDailyReview, distractorPool, activeLanguage
+        )
+    }
+}
+
+@OptIn(ExperimentalMaterial3Api::class)
+@Composable
+private fun LearnRound(
+    session: StudySession,
     module: StudyModule,
     customCards: List<Flashcard>? = null,
     onBack: () -> Unit,
@@ -119,53 +147,121 @@ fun LearnScreen(
         return
     }
 
-    var selectedGoal by remember { mutableStateOf(if (isDailyReview) LearnStudyGoal.MEMORIZE_ALL else LearnStudyGoal.EXAM_PREP) }
-    var showGoalBottomSheet by remember { mutableStateOf(!isDailyReview) }
+    val saved = session.saved
+    val pool = remember { module.cards.associateBy { it.id } }
+
+    var selectedGoal by remember {
+        mutableStateOf(
+            if (isDailyReview || saved?.optString("goal") == LearnStudyGoal.MEMORIZE_ALL.name) LearnStudyGoal.MEMORIZE_ALL
+            else LearnStudyGoal.EXAM_PREP
+        )
+    }
+    var showGoalBottomSheet by remember { mutableStateOf(!isDailyReview && saved == null) }
 
     // В ежедневном повторении порядок уже определён приоритетом очереди — не пересортировываем.
     val orderDeck: (LearnStudyGoal) -> List<Flashcard> = { goal ->
         if (isDailyReview) baseDeck else SpacedRepetitionEngine.orderCardsForGoal(baseDeck, goal)
     }
 
-    var orderedDeck by remember(baseDeck, selectedGoal) {
-        mutableStateOf(orderDeck(selectedGoal))
+    var orderedDeck by remember {
+        mutableStateOf(session.cards("order", pool).ifEmpty { orderDeck(selectedGoal) })
     }
 
-    val missedQueue = remember { mutableStateListOf<Flashcard>() }
+    val missedQueue = remember { mutableStateListOf<Flashcard>().apply { addAll(session.cards("missed", pool)) } }
 
-    val initialBlockPair = remember(orderedDeck) {
+    val initialBlockPair = remember {
         SpacedRepetitionEngine.buildNextBlockOf8(orderedDeck, 0, emptyList())
     }
 
-    var currentBlockCards by remember(orderedDeck) { mutableStateOf(initialBlockPair.first) }
-    var nextUnseenCursor by remember(orderedDeck) { mutableIntStateOf(initialBlockPair.second) }
-    var currentBlockNumber by remember(orderedDeck) { mutableIntStateOf(1) }
+    var currentBlockCards by remember { mutableStateOf(session.cards("block", pool).ifEmpty { initialBlockPair.first }) }
+    var nextUnseenCursor by remember { mutableIntStateOf(saved?.optInt("cursor") ?: initialBlockPair.second) }
+    var currentBlockNumber by remember { mutableIntStateOf(saved?.optInt("number", 1) ?: 1) }
 
-    val blockSteps = remember(currentBlockCards, selectedGoal) {
+    val blockSteps = remember {
         mutableStateListOf<LearnStepItem>().apply {
-            addAll(SpacedRepetitionEngine.buildLearnStepsForBlock(currentBlockCards, selectedGoal))
+            val items = saved?.optJSONArray("steps")
+            if (items != null) {
+                for (i in 0 until items.length()) {
+                    val entry = items.optJSONObject(i) ?: continue
+                    val card = pool[entry.optString("id")] ?: continue
+                    val type = runCatching { LearnQuestionType.valueOf(entry.optString("type")) }.getOrNull() ?: continue
+                    add(LearnStepItem(card, type, entry.optBoolean("retry")))
+                }
+            }
+            if (isEmpty()) {
+                addAll(SpacedRepetitionEngine.buildLearnStepsForBlock(currentBlockCards, selectedGoal))
+            }
         }
     }
 
-    var currentStepIndex by remember(currentBlockCards, selectedGoal) { mutableIntStateOf(0) }
-    var manualModeOverride by remember { mutableStateOf<LearnQuestionType?>(null) }
+    var currentStepIndex by remember { mutableIntStateOf(saved?.optInt("currentStepIndex") ?: 0) }
+    var manualModeOverride by remember {
+        mutableStateOf<LearnQuestionType?>(
+            saved?.optString("manual")?.takeIf { it.isNotEmpty() }
+                ?.let { name -> runCatching { LearnQuestionType.valueOf(name) }.getOrNull() }
+        )
+    }
 
-    var selectedAnswer by remember { mutableStateOf<String?>(null) }
-    var writtenInput by remember { mutableStateOf("") }
-    var isAnswerSubmitted by remember { mutableStateOf(false) }
-    var lastSubmittedCorrect by remember { mutableStateOf(false) }
+    var selectedAnswer by remember { mutableStateOf(saved?.optString("answer")?.takeIf { it.isNotEmpty() }) }
+    var writtenInput by remember { mutableStateOf(saved?.optString("input").orEmpty()) }
+    var isAnswerSubmitted by remember { mutableStateOf(saved?.optBoolean("isAnswerSubmitted") == true) }
+    var lastSubmittedCorrect by remember { mutableStateOf(saved?.optBoolean("lastSubmittedCorrect") == true) }
 
-    var correctCount by remember { mutableIntStateOf(0) }
-    var totalAttempted by remember { mutableIntStateOf(0) }
+    var correctCount by remember { mutableIntStateOf(saved?.optInt("correctCount") ?: 0) }
+    var totalAttempted by remember { mutableIntStateOf(saved?.optInt("totalAttempted") ?: 0) }
     var showCompletion by remember { mutableStateOf(false) }
 
-    val wrongCardsInSession = remember { mutableStateListOf<Flashcard>() }
+    val wrongCardsInSession = remember { mutableStateListOf<Flashcard>().apply { addAll(session.cards("wrong", pool)) } }
 
     // Оценка SM-2: карточка оценивается один раз за «проход» — повторный верный ответ на неё же
     // (например, письменный после теста) расписание не двигает; ошибка — всегда сбрасывает.
-    val gradedInSession = remember { mutableStateListOf<String>() }
-    var answerBaseline by remember { mutableStateOf<Flashcard?>(null) }
-    var ratingPending by remember { mutableStateOf(false) }
+    val gradedInSession = remember { mutableStateListOf<String>().apply { addAll(saved?.ids("graded").orEmpty()) } }
+    var answerBaseline by remember {
+        mutableStateOf<Flashcard?>(
+            saved?.optJSONObject("baseline")?.let { data -> pool[data.optString("id")]?.withProgress(data) }
+        )
+    }
+    var ratingPending by remember { mutableStateOf(saved?.optBoolean("ratingPending") == true) }
+
+    val optionSeed = remember { saved?.optInt("optionSeed") ?: kotlin.random.Random.nextInt() }
+
+    session.Persist {
+        if (showCompletion || totalAttempted == 0) {
+            null
+        } else {
+            val steps = JSONArray()
+            blockSteps.forEach { step ->
+                steps.put(
+                    JSONObject()
+                        .put("id", step.card.id)
+                        .put("type", step.questionType.name)
+                        .put("retry", step.isRetryInBlock)
+                )
+            }
+            JSONObject()
+                .put("goal", selectedGoal.name)
+                .putCards("order", orderedDeck)
+                .putCards("block", currentBlockCards)
+                .putCards("missed", missedQueue)
+                .putCards("wrong", wrongCardsInSession)
+                .put("steps", steps)
+                .put("graded", JSONArray(gradedInSession.toList()))
+                .put("optionSeed", optionSeed)
+                .put("cursor", nextUnseenCursor)
+                .put("number", currentBlockNumber)
+                .put("currentStepIndex", currentStepIndex)
+                .put("correctCount", correctCount)
+                .put("totalAttempted", totalAttempted)
+                .put("input", writtenInput)
+                .put("answer", selectedAnswer)
+                .put("isAnswerSubmitted", isAnswerSubmitted)
+                .put("lastSubmittedCorrect", lastSubmittedCorrect)
+                .put("ratingPending", ratingPending)
+                .put("baseline", answerBaseline?.progressJson())
+                .put("manual", manualModeOverride?.name)
+                .put("position", "Блок $currentBlockNumber • Задание ${currentStepIndex + 1} из ${blockSteps.size}")
+        }
+    }
 
     val applyGrade: (Flashcard, AnkiGrade, Flashcard?) -> Unit = { card, grade, baseline ->
         // Повторения назначает только «Запомнить весь материал» (и ежедневное повторение).
@@ -239,6 +335,7 @@ fun LearnScreen(
     val isWrittenMode = effectiveQuestionType == LearnQuestionType.WRITTEN && currentCard.term.isNotBlank()
 
     val options = remember(currentStepIndex, currentBlockNumber, currentCard.sessionKey, module.cards.size, distractorPool?.size) {
+        val random = kotlin.random.Random(optionSeed + 31 * currentBlockNumber + currentStepIndex)
         // В общем повторении неверные варианты берём из модуля текущей карточки (правдоподобнее),
         // а если там мало карточек — из всего пула.
         val allCards = if (distractorPool != null) {
@@ -253,7 +350,7 @@ fun LearnScreen(
         } else {
             var attempts = 0
             while (wrongAnswers.size < 3 && attempts < 25) {
-                val candidate = allCards[kotlin.random.Random.nextInt(allCards.size)]
+                val candidate = allCards[random.nextInt(allCards.size)]
                 if (candidate.sessionKey != currentCard.sessionKey && candidate.termText != currentCard.termText && candidate.termText.isNotBlank()) {
                     wrongAnswers.add(candidate.termText)
                 }
@@ -268,7 +365,7 @@ fun LearnScreen(
                 }
             }
         }
-        (wrongAnswers.toList() + currentCard.termText).shuffled()
+        (wrongAnswers.toList() + currentCard.termText).shuffled(random)
     }
 
     val recordAnswer: (Boolean) -> Unit = { isCorrect ->

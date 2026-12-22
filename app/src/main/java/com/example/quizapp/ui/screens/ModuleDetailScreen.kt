@@ -121,10 +121,44 @@ fun ModuleDetailScreen(
     /** Разбивка карточек модуля по категориям расписания (новые / изучаются / к повторению / ждут срока). */
     reviewStats: ModuleReviewStats = ModuleReviewStats(),
     /** Повторить только карточки этого модуля, у которых наступил срок; null — кнопки нет. */
-    onStartReview: (() -> Unit)? = null
+    onStartReview: (() -> Unit)? = null,
+    onResetProgress: () -> Unit = {}
 ) {
     val s = LocalStrings.current
     val context = LocalContext.current
+    var showResetConfirm by remember { mutableStateOf(false) }
+    val hasProgress = module.cards.any {
+        it.masteryScore > 0 || it.isMastered || it.needsReview || it.reviewCount > 0 ||
+            it.repetitions > 0 || it.lapses > 0 || it.nextReviewTimestamp > 0L
+    }
+    if (showResetConfirm) {
+        val scheduled = module.cards.count { it.nextReviewTimestamp > 0L || it.needsReview }
+        AlertDialog(
+            onDismissRequest = { showResetConfirm = false },
+            title = { Text("Сбросить прогресс?") },
+            text = {
+                Text(
+                    "Все карточки модуля вернутся в «Не изучено». Будет стёрто:\n" +
+                        "• статусы: изучено — ${module.learningCount}, усвоено — ${module.masteredCount}\n" +
+                        "• расписание интервальных повторений ($scheduled)\n" +
+                        "• история повторений и ошибок\n" +
+                        "• сохранённое место остановки в режимах\n\n" +
+                        "Отменить сброс нельзя. Сами карточки, картинки и отметки останутся."
+                )
+            },
+            confirmButton = {
+                TextButton(
+                    onClick = {
+                        showResetConfirm = false
+                        clearStudySessions(context, module.id)
+                        onResetProgress()
+                    },
+                    modifier = Modifier.testTag("confirm_reset_progress_button")
+                ) { Text("Сбросить", color = MaterialTheme.colorScheme.error) }
+            },
+            dismissButton = { TextButton(onClick = { showResetConfirm = false }) { Text("Отмена") } }
+        )
+    }
     var ttsEngine by remember { mutableStateOf<TextToSpeech?>(null) }
     var ttsPickerTargetText by remember { mutableStateOf<String?>(null) }
 
@@ -558,6 +592,16 @@ fun ModuleDetailScreen(
                                     }
                                 }
                             }
+                        }
+                    }
+                    if (hasProgress) {
+                        TextButton(
+                            onClick = { showResetConfirm = true },
+                            modifier = Modifier
+                                .align(Alignment.End)
+                                .testTag("reset_progress_button")
+                        ) {
+                            Text("Сбросить прогресс", color = MaterialTheme.colorScheme.error)
                         }
                     }
                 }
