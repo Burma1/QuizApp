@@ -1,0 +1,14 @@
+<?xml version="1.0" encoding="utf-8"?><!--
+   Правила облачного бэкапа и переноса на новое устройство (API 31+).
+   В копию попадают настройки/данные приложения и папка с картинками карточек.
+-->
+<data-extraction-rules>
+    <cloud-backup>
+        <include domain="sharedpref" path="." />
+        <include domain="file" path="card_images" />
+    </cloud-backup>
+    <device-transfer>
+        <include domain="sharedpref" path="." />
+        <include domain="file" path="card_images" />
+    </device-transfer>
+</data-extraction-rules>

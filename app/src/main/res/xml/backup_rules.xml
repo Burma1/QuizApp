@@ -1,0 +1,8 @@
+<?xml version="1.0" encoding="utf-8"?><!--
+   Правила автобэкапа Android (для устройств до API 31).
+   В копию попадают настройки/данные приложения и папка с картинками карточек.
+-->
+<full-backup-content>
+    <include domain="sharedpref" path="." />
+    <include domain="file" path="card_images" />
+</full-backup-content>
